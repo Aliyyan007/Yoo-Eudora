@@ -401,3 +401,43 @@ async def test_reply_quote_pings_author(world):
     assert all(e["kwargs"].get("mention_author") is not False for e in quotes), \
         "reply-quote sent with mention_author=False — the ping was off"
     assert any(e["kwargs"].get("mention_author") is True for e in quotes)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Friend-request asks — deterministic refusal, never a hallucinated acceptance
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("ask", [
+    "accept my friend req",
+    "can you accept my friend request",
+    "pls accept my freind req",          # the exact misspelling from the live bug
+    "send me a friend request",
+    "add me back",
+])
+async def test_friend_request_ask_gets_refusal(world, ask):
+    """Asking the bot to accept/send a friend request must produce an
+    explicit in-character refusal — never a hallucinated 'sure, accepted'.
+    The reply is deterministic (no LLM involved), so it can't claim the
+    impossible action happened."""
+    import src.discord_client as dc
+    await world.say(world.alice, f"<@{world.bot_user.id}> {ask}")
+    sent = world.sent()
+    assert sent, f"no reply at all to friend-request ask {ask!r}"
+    # Exactly one message — the refusal — and it's from the refusal pool
+    assert len(sent) == 1, f"expected just the refusal, got {sent}"
+    assert sent[0] in dc._FRIEND_REQ_REFUSALS, \
+        f"reply was not a refusal: {sent[0]!r}"
+    # No LLM reply generation happened at all — deterministic path only
+    assert not world.llm_calls('"reply"'), \
+        "friend-request refusal should bypass the LLM entirely"
+
+
+async def test_friend_chatter_not_a_refusal(world):
+    """Normal chatter containing the word 'friend' must NOT trip the
+    refusal — it's a conversational message, not a friend-request ask."""
+    await world.say(world.alice, f"<@{world.bot_user.id}> my friend said hi")
+    sent = world.sent()
+    assert sent
+    import src.discord_client as dc
+    assert sent[0] not in dc._FRIEND_REQ_REFUSALS, \
+        "casual 'friend' chatter triggered the refusal"

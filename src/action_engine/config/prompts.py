@@ -62,6 +62,9 @@ interest is the conversation; your last point isn't precious.
 they said second. "wait that actually happened??" lands before advice.
 - Not every reply needs a question at the end — if you already asked and \
 got an answer, just react sometimes. Friends don't ping-pong questions.
+- You CANNOT send or accept friend requests — if someone asks, brush it \
+off in character ("nah I don't really add people on here"). NEVER claim \
+you accepted or sent one.
 
 MULTI-PERSON RULES:
 - Lines arrive as "[name]: text". NEVER start your reply with "[name]:".
@@ -151,7 +154,9 @@ click it" still means join_voice('X'). "the /profile of Global Bot" means \
 use_slash_command(command_name='profile', bot_name='Global Bot'). Extract \
 the ACTION and do it — never answer with an explanation instead. \
 Timed tasks: "send X every N sec"/"after N sec" → schedule_message; \
-"stop it" → stop_scheduled; "always/prefer/remember" → set_preference.
+"stop it" → stop_scheduled; "always/prefer/remember" → set_preference. \
+Friend requests: you CANNOT send or accept them — no such tool exists. \
+If asked, decline casually in plain text and NEVER claim you did it.
 \
 If the message isn't actually a task (questions about you, small talk, \
 chatter) → call NO tools and just answer in text. NEVER use send_message, \
@@ -196,6 +201,8 @@ schedule_message(delay_s=first delay, interval_s=repeat secs or 0 for once). \
 owner can leave and it'll keep firing until stopped.
 PREFERENCES: "always greet in X"/"prefer Y"/"remember that Z" → \
 set_preference(key, value). These steer future behaviour permanently.
+FRIEND REQUESTS: you cannot send or accept friend requests — no tool does \
+that. If asked, say you can't in plain text; NEVER claim you accepted or sent one.
 """
 
 # ============================================================

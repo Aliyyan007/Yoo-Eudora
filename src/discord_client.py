@@ -80,6 +80,17 @@ def _own_persona_ids() -> Set[int]:
     except Exception:
         return set()
 
+# In-character refusals for friend-request asks — the bot can never accept
+# or send them, and the LLM used to hallucinate "sure, accepted". A human
+# who doesn't add people just brushes it off like this.
+_FRIEND_REQ_REFUSALS = [
+    "nah i don't really add people on here, just talk here",
+    "i don't do friend requests on this acc tbh — here is fine tho",
+    "lol nah i'm good, we can just chat in here",
+    "don't really accept friend reqs, nothing personal",
+    "nah mb, i barely use the friends list — just message here",
+]
+
 # ── Safety / rate-limit constants ─────────────────────────────────────────────
 CHANNEL_COOLDOWN_S = 8      # seconds between replies in same channel
 DM_COOLDOWN_S = 12          # seconds between DM replies
@@ -3489,6 +3500,34 @@ class AIPersonaClient(discord.Client):
             logger.info(f"[cmd] detect_command result: cmd_type={cmd_type}, params={cmd_params}")
             cmd_handled = False   # stays False when no command ran — referenced
                                   # later by the attempt-pushback note below
+
+            # ── Friend-request asks — deterministic in-character refusal ──
+            # The bot can never accept or send friend requests. Left to the
+            # LLM it hallucinated "sure, already accepted" — claiming an
+            # action it cannot perform. Refuse through the same human typing
+            # pipeline instead, then stop (no LLM reply).
+            if cmd_type == "friend_request":
+                refusal = random.choice(_FRIEND_REQ_REFUSALS)
+                logger.info(f"Friend-request ask from {message.author.name} — refusing in character")
+                await asyncio.sleep(random.uniform(2.0, 5.0))
+                if self.is_closed() or self._is_stale_self():
+                    return
+                async with message.channel.typing():
+                    await asyncio.sleep(human_timing.typing_seconds(
+                        refusal, persona_id=self.persona.id))
+                sent = await message.channel.send(refusal)
+                self.last_replied[ch_id] = time.time()
+                self.last_sent[ch_id] = refusal
+                self.record_send(ch_id)
+                # Mirror the abuse-path bookkeeping so follow-ups don't hit
+                # the reply gate cold.
+                self.sticky_until[ch_id] = time.time() + 120
+                _au = str(message.author.id)
+                self.conversation_tracker.setdefault(ch_id, {})[_au] = time.time()
+                if ch_id not in self.history_cache:
+                    self.history_cache[ch_id] = deque(maxlen=40)
+                self.history_cache[ch_id].append(sent)
+                return
 
             # Fallback: check vc_manager's more comprehensive VC join detection
             if not cmd_type and detect_vc_join_request(trigger_text):

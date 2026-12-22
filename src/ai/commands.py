@@ -48,6 +48,20 @@ COMMAND_PATTERNS = [
      "bump_server", "User wants to bump the server(s)"),
     (r'\b(bump\s+with\s+(\w+))\b', "bump_with", "User wants to bump with a specific bot"),
 
+    # Friend-request asks — the bot can never accept/send these. Detected
+    # explicitly so the reply is a deterministic refusal instead of the
+    # LLM hallucinating "sure, accepted" for an action it cannot perform.
+    # Covers the common misspellings (freind/firend/frined) users type.
+    (r'\b(?:accept|except|approve)\s+(?:the\s+|my\s+|ur\s+|your\s+|this\s+|that\s+)?'
+     r'(?:(?:friend|freind|firend|frined)\s*(?:request|req|reqest|invite)|requests?|req)\b',
+     "friend_request", "User wants the bot to accept a friend request"),
+    (r'\b(?:send|sent|drop)\s+(?:me\s+)?(?:a\s+|ur\s+|your\s+)?'
+     r'(?:friend|freind|firend)\s*(?:request|req|invite)\b',
+     "friend_request", "User wants the bot to send a friend request"),
+    (r'\b(?:add\s+me\s+(?:back|as\s+a?\s*(?:friend|freind)|on\s+discord)'
+     r'|(?:friend|freind)\s+me\s+back)\b',
+     "friend_request", "User is asking to be added as a friend"),
+
     # Ping control
     (r'\b(stop\s+pinging|don\'?t\s+ping|no\s+more\s+pinging|stop\s+the\s+ping)\b',
      "stop_pinging", "User wants to stop chat revive pings"),
