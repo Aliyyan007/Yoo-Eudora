@@ -44,6 +44,7 @@ from .ai.reactions import react_to_message, select_emoji, get_tracker, persona_e
 from .ai.stickers_gifs import get_sticker_manager, get_gif_manager, is_gif_request
 from .ai import human_timing
 from .ai import sleep_schedule
+from .ai import socials
 from .ai import typos as _typos
 from .ai.status_manager import get_status_manager
 from .ai.user_behavior import should_store_message, extract_potential_facts, get_engagement_tracker
@@ -3521,6 +3522,36 @@ class AIPersonaClient(discord.Client):
                 self.record_send(ch_id)
                 # Mirror the abuse-path bookkeeping so follow-ups don't hit
                 # the reply gate cold.
+                self.sticky_until[ch_id] = time.time() + 120
+                _au = str(message.author.id)
+                self.conversation_tracker.setdefault(ch_id, {})[_au] = time.time()
+                if ch_id not in self.history_cache:
+                    self.history_cache[ch_id] = deque(maxlen=40)
+                self.history_cache[ch_id].append(sent)
+                return
+
+            # ── Social-media asks — deterministic handle consistency ──────
+            # Left to the LLM, "whats ur instagram" invented a handle and a
+            # "wrong" follow-up invented ANOTHER one. Handles are configured
+            # per persona in the env file; the answer comes straight from
+            # config — the same every time, no improvisation. Unsupported
+            # platforms (reddit, twitter...) get a fixed brush-off.
+            _social_ask = socials.detect_social_ask(trigger_text)
+            if _social_ask:
+                _platform, _supported, _plural = _social_ask
+                reply_txt = socials.build_ask_reply(
+                    self.persona.id, _platform, _supported, _plural)
+                logger.info(f"Social ask ({_platform}) from {message.author.name} — configured answer")
+                await asyncio.sleep(random.uniform(2.0, 5.0))
+                if self.is_closed() or self._is_stale_self():
+                    return
+                async with message.channel.typing():
+                    await asyncio.sleep(human_timing.typing_seconds(
+                        reply_txt, persona_id=self.persona.id))
+                sent = await message.channel.send(reply_txt)
+                self.last_replied[ch_id] = time.time()
+                self.last_sent[ch_id] = reply_txt
+                self.record_send(ch_id)
                 self.sticky_until[ch_id] = time.time() + 120
                 _au = str(message.author.id)
                 self.conversation_tracker.setdefault(ch_id, {})[_au] = time.time()

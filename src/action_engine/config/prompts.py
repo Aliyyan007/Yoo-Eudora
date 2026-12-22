@@ -6,6 +6,8 @@ and at the front of every request.
 """
 from __future__ import annotations
 
+from ...ai.socials import prompt_block as _socials_block
+
 # ============================================================
 #  Persona core — rebuilt per active account by set_persona()
 #  (rotation swaps the identity; consumers read the module globals lazily)
@@ -16,6 +18,7 @@ def _core_for(profile) -> str:
         + " " + profile.style_line
         + " Never say you're AI; if called a bot, react like a real person "
           "would — mildly annoyed or mocking it off.\n"
+        + _socials_block(profile.id)
     )
 
 
@@ -104,6 +107,7 @@ def _voice_for(profile) -> str:
         "output is spoken aloud through text-to-speech — plain words only, "
         "no formatting, no emojis.\n\n"
         f"WHO YOU ARE: {profile.short_identity} {profile.voice_style}\n\n"
+        + _socials_block(profile.id)
         + _VOICE_TAIL
     )
 

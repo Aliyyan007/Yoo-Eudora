@@ -94,9 +94,12 @@ def set_persona(profile) -> None:
     _ACTIVE = profile
     PERSONA = _persona_block(profile)
     IDENTITY_LINE = profile.short_identity
-    REPLY_SYSTEM = PERSONA + _REPLY_RULES
+    # Social handles are configured per persona in the env — pinned in the
+    # system prompt so the model can't improvise or rotate them.
+    from .socials import prompt_block as _socials_prompt_block
+    REPLY_SYSTEM = PERSONA + _socials_prompt_block(profile.id) + _REPLY_RULES
     REPLY_SYSTEM_VISION = PERSONA + _VISION_RULES
-    VOICE_REPLY_SYSTEM = _voice_block(profile)
+    VOICE_REPLY_SYSTEM = _voice_block(profile) + _socials_prompt_block(profile.id)
     PROACTIVE_SYSTEM = _proactive_block(profile)
     SELF_REFLECTION_SYSTEM = _reflection_block(profile)
 
@@ -153,7 +156,8 @@ OUTPUT JSON:
 }"""
 
 # Import-time build of the persona-bound globals (rotation re-runs set_persona)
-REPLY_SYSTEM = PERSONA + _REPLY_RULES
+from .socials import prompt_block as _socials_prompt_block
+REPLY_SYSTEM = PERSONA + _socials_prompt_block(_ACTIVE.id) + _REPLY_RULES
 REPLY_SYSTEM_VISION = PERSONA + _VISION_RULES
 
 # ── Voice reply system (real-time spoken conversation) ────────────────────────
@@ -163,7 +167,7 @@ REPLY_SYSTEM_VISION = PERSONA + _VISION_RULES
 # chat but sound bizarre when spoken — TTS reads them letter-by-letter or as
 # nonsense words. So the voice persona uses FULL WORDS and SPOKEN slang only.
 
-VOICE_REPLY_SYSTEM = _voice_block(_ACTIVE)
+VOICE_REPLY_SYSTEM = _voice_block(_ACTIVE) + _socials_prompt_block(_ACTIVE.id)
 
 
 # ── Memory extraction ─────────────────────────────────────────────────────────
