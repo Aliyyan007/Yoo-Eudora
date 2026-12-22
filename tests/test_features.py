@@ -384,3 +384,20 @@ async def test_processed_msgs_bound(world):
     for i in range(40):
         await world.say(world.alice, f"short msg {i}", advance=0.2)
     assert len(world.client.processed_msgs) <= 200
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Reply-quote pinging — a silent reply-quote goes unnoticed
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def test_reply_quote_pings_author(world):
+    """Reply-quote sends must ping the author. mention_author=False made
+    replies land silently, so the person never got notified of the answer —
+    Discord's own client pings when you click reply."""
+    await world.say(world.alice, f"<@{world.bot_user.id}> hey")
+    ch = world.channel()
+    quotes = [e for e in ch.sent_log if e["message"].reference is not None]
+    assert quotes, "mention-triggered reply should quote the original message"
+    assert all(e["kwargs"].get("mention_author") is not False for e in quotes), \
+        "reply-quote sent with mention_author=False — the ping was off"
+    assert any(e["kwargs"].get("mention_author") is True for e in quotes)

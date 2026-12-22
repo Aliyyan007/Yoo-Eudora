@@ -201,7 +201,10 @@ async def send_message(
 
     try:
         if reply_target is not None and hasattr(ch, "send"):
-            sent = await ch.send(final, reference=reply_target)
+            # Ping the replied-to author — a silent reply-quote goes
+            # unnoticed, especially in busy channels.
+            sent = await ch.send(final, reference=reply_target,
+                                 mention_author=True)
         else:
             sent = await ch.send(final)
     except discord.HTTPException as e:

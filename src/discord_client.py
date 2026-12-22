@@ -4160,10 +4160,11 @@ class AIPersonaClient(discord.Client):
 
                     try:
                         if use_reply_quote and i == 0:
-                            # mention_author=False — a human quoting a message
-                            # doesn't trigger a phone ping every time. The
-                            # default True made every reply a notification.
-                            await message.reply(burst_text, mention_author=False)
+                            # mention_author=True — the reply quote pings the
+                            # person being answered, otherwise the reply lands
+                            # silently and they never notice it. Discord's
+                            # client does the same when you click reply.
+                            await message.reply(burst_text, mention_author=True)
                         else:
                             await message.channel.send(burst_text)
                     except (discord.NotFound, discord.HTTPException):
