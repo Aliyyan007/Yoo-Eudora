@@ -18,6 +18,9 @@ sys.path.insert(0, ROOT)
 
 # ── Scrub dangerous env BEFORE src imports ────────────────────────────────────
 # config/.env holds REAL tokens — llm.py / d1_client load it at import time.
+# Stop src loaders re-injecting real secrets into the test process behind
+# the scrub's back (llm.py load_dotenv / d1_client file fallback).
+os.environ["EUDORA_NO_ENV_FILE"] = "1"
 os.environ["GROQ_API_KEY"] = "fake-key-for-tests"
 for _i in range(2, 20):
     os.environ.pop(f"GROQ_API_KEY_{_i}", None)

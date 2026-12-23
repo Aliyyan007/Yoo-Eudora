@@ -52,6 +52,29 @@ class SimWorld:
     def __init__(self):
         self.clock = VirtualClock()
         self._clock_patch = ClockPatch(self.clock).install()
+        # Pin the personas' UK wall-clock to mid-afternoon. Without this the
+        # whole sim is flaky by real time-of-day: run the suite at 8am in
+        # UTC+5 and it's 3am in London — every persona is asleep, every
+        # mention defers to morning, and unrelated tests fail. Tests that
+        # exercise the sleep gates monkeypatch them explicitly.
+        import datetime as _dt
+        import src.utils.delays as _delays
+        import src.ai.sleep_schedule as _ss
+
+        def _pinned_uk_now():
+            try:
+                from zoneinfo import ZoneInfo
+                tz = ZoneInfo("Europe/London")
+            except Exception:
+                tz = _dt.timezone.utc
+            now = _dt.datetime.fromtimestamp(self.clock.time(), tz)
+            return now.replace(hour=15, minute=0, second=0, microsecond=0)
+
+        self._uk_now_orig = []
+        for mod in (_delays, _ss):
+            if hasattr(mod, "uk_now"):
+                self._uk_now_orig.append((mod, mod.uk_now))
+                mod.uk_now = _pinned_uk_now
         self.llm = ScriptedLLM()
         self.pool = None
         self.client = None
@@ -252,6 +275,8 @@ class SimWorld:
             await self.client.teardown()
         except Exception:
             pass
+        for mod, orig in getattr(self, "_uk_now_orig", []):
+            mod.uk_now = orig
         self._clock_patch.uninstall()
 
     # ── random seed helper ───────────────────────────────────────────

@@ -121,6 +121,16 @@ def _calm(world):
     world.client.mood_engine.set_mood("flat")
 
 
+@pytest.fixture(autouse=True)
+def _no_algo_reactions(monkeypatch):
+    """Timing tests compare end-to-end delays. The algorithmic reactor
+    fires randomly and inserts a multi-second react→typing gap into some
+    replies but not others — enough noise to invert any comparison. No
+    test in this file asserts reactions, so pin the path off."""
+    monkeypatch.setattr(
+        "src.discord_client.react_to_message", lambda *a, **k: None)
+
+
 # ── Trigger / reply text fixtures (scrubbed of command/sentiment tells) ──────
 
 # ~410 chars, no '?', no commas, no advice/math/emotional keywords — the

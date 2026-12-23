@@ -280,7 +280,7 @@ async def test_resolve_channel_here_and_id(world):
 
 # â”€â”€ scheduler + bump state persistence via server_state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-def test_scheduler_survives_via_server_state(sandbox):
+async def test_scheduler_survives_via_server_state(sandbox):
     from src.action_engine.core.scheduler import Scheduler
 
     class _Bot:
@@ -293,7 +293,7 @@ def test_scheduler_survives_via_server_state(sandbox):
     s1._save()
 
     s2 = Scheduler(_Bot())
-    s2._load()
+    await s2._load()
     assert "abc123" in s2.tasks
     assert s2.tasks["abc123"]["content"] == "hi"
 

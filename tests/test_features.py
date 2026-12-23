@@ -91,7 +91,7 @@ async def test_deferred_reply_actually_replays(world):
                           at=world.clock.time(), mentions=[world.bot_user])
     ch.messages.append(msg)
     # Simulate: the id was already seen (this is what killed replays before)
-    world.client.processed_msgs.append(msg.id)
+    world.client._mark_msg_processed(msg.id)
     prt.add_deferred(
         world.client.persona.id,
         guild_id=world.guild.id,
