@@ -69,7 +69,9 @@ class Settings(BaseSettings):
     # supports persona-only token layouts (DISCORD_TOKEN_ISLA/ROWAN without a
     # legacy DISCORD_TOKEN), and requiring this here silently disabled every
     # action capability in that valid configuration.
-    discord_token: str = Field("", alias="DISCORD_TOKEN")
+    # Secrets are repr=False — pytest tracebacks and debug logs print full
+    # model reprs, and a crash report must never carry live tokens/keys.
+    discord_token: str = Field("", alias="DISCORD_TOKEN", repr=False)
 
     # Comma-separated list of owner IDs — "123" or "123,456" both work.
     owner_user_id: str = Field("0", alias="OWNER_USER_ID")
@@ -113,9 +115,10 @@ class Settings(BaseSettings):
     groq_model_vision: str = Field(
         "meta-llama/llama-4-scout-17b-16e-instruct", alias="GROQ_MODEL_VISION"
     )
+    groq_request_timeout_s: float = Field(45.0, alias="GROQ_REQUEST_TIMEOUT_S")
 
     # --- Klipy ---
-    klipy_api_key: str = Field("", alias="KLIPY_API_KEY")
+    klipy_api_key: str = Field("", alias="KLIPY_API_KEY", repr=False)
 
     # --- Behaviour ---
     message_history_limit: int = Field(20, alias="MESSAGE_HISTORY_LIMIT")
@@ -129,7 +132,7 @@ class Settings(BaseSettings):
     # --- Voice chat ---
     voice_enabled: bool = Field(True, alias="VOICE_ENABLED")
     voice_stt_model: str = Field("whisper-large-v3-turbo", alias="VOICE_STT_MODEL")
-    fish_api_key: str = Field("", alias="FISH_API_KEY")
+    fish_api_key: str = Field("", alias="FISH_API_KEY", repr=False)
     fish_voice_id: str = Field("", alias="FISH_VOICE_ID")
     fish_model: str = Field("s2.1-pro-free", alias="FISH_MODEL")
     # Behaviour timing
@@ -143,7 +146,7 @@ class Settings(BaseSettings):
     voice_smart_turn: bool = Field(True, alias="VOICE_SMART_TURN")
 
     # --- Derived (not from env directly) ---
-    groq_keys: List[str] = Field(default_factory=list)
+    groq_keys: List[str] = Field(default_factory=list, repr=False)
 
     @field_validator("command_channel_id", mode="before")
     @classmethod

@@ -9,7 +9,7 @@ import os
 import random
 import asyncio
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Dict, Optional, Set
 from loguru import logger
 import discord
@@ -483,7 +483,8 @@ class AIPersonaClient(discord.Client):
         # Dedup window for inbound message ids. 200 ids evaporate in minutes
         # on a busy channel — an evicted id can be re-processed and answered
         # twice (replayed deferred items, history fetches).
-        self.processed_msgs = deque(maxlen=2000)
+        self.processed_msgs = OrderedDict()
+        self._processed_msgs_max = 2000
         self.history_cache: dict = {}      # channel_id -> deque of last 40 messages
 
         # Daily message counters
@@ -605,6 +606,24 @@ class AIPersonaClient(discord.Client):
         self._imperative_last: Dict[str, float] = {}
         # Per-message flag cache — bounded so it can't grow per message id
         self._msg_flags: Dict[int, dict] = {}
+
+    # ── Message-id dedup ───────────────────────────────────────────────────
+
+    def _mark_msg_processed(self, message_id: int) -> None:
+        """Record an inbound id in a bounded LRU window."""
+        mid = int(message_id)
+        self.processed_msgs[mid] = None
+        self.processed_msgs.move_to_end(mid)
+        while len(self.processed_msgs) > self._processed_msgs_max:
+            self.processed_msgs.popitem(last=False)
+
+    def _is_msg_processed(self, message_id: int) -> bool:
+        """True when this inbound id is still inside the dedup window."""
+        mid = int(message_id)
+        if mid not in self.processed_msgs:
+            return False
+        self.processed_msgs.move_to_end(mid)
+        return True
 
     # ── Daily cap management ───────────────────────────────────────────────
 
@@ -1065,7 +1084,7 @@ class AIPersonaClient(discord.Client):
                         msg = await channel.fetch_message(it["message_id"])
                         if msg is None or self.is_closed():
                             continue
-                        self.processed_msgs.append(msg.id)   # never re-enter
+                        self._mark_msg_processed(msg.id)   # never re-enter
                         await self._reply_locked(msg, str(it["channel_id"]))
                         prt.mark_pending_handled(self.persona.id,
                                                  [it["message_id"]])
@@ -1145,7 +1164,7 @@ class AIPersonaClient(discord.Client):
                             continue
                         if m.author.id in sibling_ids or m.id in handled_ids:
                             continue
-                        if m.id in self.processed_msgs:
+                        if self._is_msg_processed(m.id):
                             continue
                         if my_latest and m.created_at <= my_latest:
                             continue   # I already spoke after it — was seen
@@ -1172,7 +1191,7 @@ class AIPersonaClient(discord.Client):
                         if not hit:
                             continue
                         seen_auth.add(m.author.id)
-                        self.processed_msgs.append(m.id)
+                        self._mark_msg_processed(m.id)
                         logger.info(
                             f"[catchup] answering {m.author.name}'s "
                             f"offline-window message in #{ch.name}: "
@@ -1811,20 +1830,16 @@ class AIPersonaClient(discord.Client):
                                 "chat's dead fr", "hello?? anyone alive",
                             ])
                         msg = ping_prefix + msg
+                        ok_re, why_re = output_guard.validate_outbound(
+                            msg, persona_id=self.persona.id, surface="proactive")
+                        if not ok_re:
+                            metrics.incr("outbound.suppressed", surface="re_engage", reason=why_re[0])
+                            logger.warning(
+                                f"[guard] re-engagement suppressed ({','.join(why_re)}): {msg[:80]!r}")
+                            continue
 
-                        # Apply ping bookkeeping for the chosen action —
-                        # record_* hits the D1-backed state store (sync)
-                        if action == "everyone":
-                            await self._offloop(ping_ctrl.record_everyone_ping, ch_id)
-                        elif action == "here":
-                            await self._offloop(ping_ctrl.record_here_ping, ch_id)
-                        elif pinged_user:
-                            await self._offloop(
-                                ping_ctrl.record_user_ping, ch_id, pinged_user.id)
-                            # Track conversation with this user
-                            if ch_id not in self.conversation_tracker:
-                                self.conversation_tracker[ch_id] = {}
-                            self.conversation_tracker[ch_id][str(pinged_user.id)] = time.time()
+                        if not self.can_send(ch_id):
+                            continue
 
                         # Atomically reserve the shared engagement slot —
                         # re-engagement races proactive/post-bump loops otherwise.
@@ -1843,6 +1858,20 @@ class AIPersonaClient(discord.Client):
                                 await asyncio.sleep(typing_dur)
                             sent = await channel.send(msg)
                             reservation.commit(sent, kind="re_engage")
+                            self.record_send(ch_id)
+                            # Ping cooldowns are spent only after the send
+                            # lands — a lost reservation or Discord failure
+                            # must not consume a ping nobody ever saw.
+                            if action == "everyone":
+                                await self._offloop(ping_ctrl.record_everyone_ping, ch_id)
+                            elif action == "here":
+                                await self._offloop(ping_ctrl.record_here_ping, ch_id)
+                            elif pinged_user:
+                                await self._offloop(
+                                    ping_ctrl.record_user_ping, ch_id, pinged_user.id)
+                                if ch_id not in self.conversation_tracker:
+                                    self.conversation_tracker[ch_id] = {}
+                                self.conversation_tracker[ch_id][str(pinged_user.id)] = time.time()
                             logger.info(f"Re-engagement ({action}) in #{channel.name}: {msg}")
                         finally:
                             reservation.abort()
@@ -1911,9 +1940,9 @@ class AIPersonaClient(discord.Client):
             return
 
         # Dedup
-        if message.id in self.processed_msgs:
+        if self._is_msg_processed(message.id):
             return
-        self.processed_msgs.append(message.id)
+        self._mark_msg_processed(message.id)
 
         # Define ch_id early (needed by tracking systems below)
         ch_id = str(message.channel.id)
@@ -1933,12 +1962,13 @@ class AIPersonaClient(discord.Client):
                     # path must not wait on. The handler only uses ctx for
                     # guild scoping + live-bot rebinding on auto-bump.
                     from src.action_engine.tools.context import ToolContext
+                    from .persona.manager import get_live_client as _get_live_client
                     ctx = ToolContext(
                         bot=self,
                         guild=getattr(message, "guild", None),
                         current_channel_id=message.channel.id,
                         author_id=message.author.id,
-                        bot_getter=lambda: self,
+                        bot_getter=lambda: _get_live_client() or self,
                     )
                     await handle_bump_message(ctx, message)
             except Exception as e:  # noqa: BLE001
@@ -2005,8 +2035,12 @@ class AIPersonaClient(discord.Client):
             pass
 
         # ── User behavior tracking (algorithmic) ────────────────────────────
-        # Track engagement and classify message value for memory storage
-        if not message.author.bot:
+        # Track engagement and classify message value for memory storage. User
+        # accounts don't set author.bot, so every rotating persona id must be
+        # excluded explicitly — otherwise Isla's messages feed Eudora's
+        # "human engagement" bookkeeping and keep failed outreach alive.
+        _own_ids = _own_persona_ids()
+        if not message.author.bot and message.author.id not in _own_ids:
             # Cross-modal memory: remember their recent text so a voice reply
             # can reference what they typed (per-user, not per-channel)
             if message.content and message.content.strip():
@@ -2101,8 +2135,15 @@ class AIPersonaClient(discord.Client):
                     ch_id, window_minutes=10, own_ids=_own_persona_ids() or {self.user.id})
                 # New participant = hasn't spoken in recent cache AND channel isn't too busy
                 is_new_participant = (user_msgs_in_cache <= 1 and active_users_count < 8)
-                # Returning user = check if they spoke in the last hour by looking at a wider window
-                is_returning_user = is_new_participant  # Simplified: treat all new participants as potentially returning
+                # Returning user = absent from the recent cache but present in
+                # the channel's older cached history. This is deliberately not
+                # a storage read: the ambient probability hot path must stay
+                # memory-only.
+                is_returning_user = (
+                    is_new_participant
+                    and self.msg_cache.has_user_history(
+                        ch_id, str(message.author.id), older_than_s=3600)
+                )
                 # Bounded — one entry per message id, evict oldest past 500
                 if len(self._msg_flags) > 500:
                     for _k in list(self._msg_flags.keys())[:250]:
@@ -2964,6 +3005,7 @@ class AIPersonaClient(discord.Client):
                 is_new_participant=is_new_participant,
                 is_returning_user=is_returning_user,
                 recently_joined=bool(join_ts and (now - join_ts) < 1800),
+                mentions_other_name=msg_has_other_name,
             ))
 
             if random.random() < chance:
@@ -3362,6 +3404,31 @@ class AIPersonaClient(discord.Client):
         if not is_owner(message.author.id):
             abuse_response = self.abuse_handler.handle_abuse(message.author.id, message.content)
         if abuse_response:
+            # Abuse inside a busy channel is often aimed at someone else. The
+            # reply gate may have passed only because a sticky conversation is
+            # open; fighting back there is both socially wrong and a bot tell.
+            _ref_msg = getattr(message.reference, "resolved", None)
+            _reply_to_me = (
+                _ref_msg is not None
+                and getattr(getattr(_ref_msg, "author", None), "id", None) == self.user.id
+            )
+            _convo_ts = self.conversation_tracker.get(ch_id, {}).get(str(message.author.id), 0)
+            _in_convo = (time.time() - _convo_ts) < 240
+            _name = (getattr(self.persona, "name", "") or "").lower()
+            _name_hit = bool(
+                _name and len(_name) >= 3
+                and re.search(r"\b" + re.escape(_name) + r"\b",
+                              (message.clean_content or "").lower())
+            )
+            _abuse_directed = (
+                is_dm or (self.user in message.mentions) or _reply_to_me
+                or _in_convo or _name_hit
+            )
+            if not _abuse_directed:
+                logger.debug(
+                    f"Abuse detected from {message.author.name} but not directed at us — staying out")
+                abuse_response = None
+        if abuse_response:
             # Fight back with the abuse response instead of the AI reply
             logger.info(f"Abuse detected from {message.author.name} — fighting back")
             # Read + type like a person — instant fight-back is a tell
@@ -3700,9 +3767,17 @@ class AIPersonaClient(discord.Client):
             # same story. A second "wyd" should get a callback ("literally just
             # said — the rig"), not a freshly invented activity.
             try:
-                _wyd = getattr(self, "_wyd_answer", None)
-                if _wyd and time.time() - _wyd[1] < 2700:
-                    transcript = (f"[you already answered 'wyd' recently with: "
+                _wyd_answers = getattr(self, "_wyd_answers", None)
+                if _wyd_answers is None:
+                    _wyd_answers = {}
+                    self._wyd_answers = _wyd_answers
+                now_wyd = time.time()
+                for _k, _v in list(_wyd_answers.items()):
+                    if now_wyd - _v[1] >= 2700:
+                        _wyd_answers.pop(_k, None)
+                _wyd = _wyd_answers.get(ch_id)
+                if _wyd:
+                    transcript = (f"[you already answered 'wyd' recently IN THIS CHANNEL with: "
                                   f"\"{_wyd[0]}\" — SAME activity if they're "
                                   f"re-asking, but phrase it differently "
                                   f"('still on the wallpapers', 'same as before "
@@ -4311,7 +4386,12 @@ class AIPersonaClient(discord.Client):
                         r"\b(wyd|what\s+(?:are|r)\s+(?:you|u)\s+(?:doing|up\s+to)|"
                         r"whatcha\s+doing|what\s+u\s+doing|wassup|what'?s\s+up)\b",
                         trigger_text or "", re.IGNORECASE):
-                        self._wyd_answer = (reply_text.strip()[:80], time.time())
+                        if not hasattr(self, "_wyd_answers"):
+                            self._wyd_answers = {}
+                        self._wyd_answers[ch_id] = (reply_text.strip()[:80], time.time())
+                        if len(self._wyd_answers) > 40:
+                            oldest = min(self._wyd_answers, key=lambda k: self._wyd_answers[k][1])
+                            self._wyd_answers.pop(oldest, None)
                 except Exception:
                     pass
 
@@ -4418,6 +4498,14 @@ class AIPersonaClient(discord.Client):
                             for b in list(self.reply_history.get(ch_id, []))[-4:]):
                         logger.debug(f"Suppressed repeat generic burst: '{burst_text[:40]}'")
                         burst_text = None
+                    if burst_text:
+                        ok_burst, why_burst = output_guard.validate_outbound(
+                            burst_text, persona_id=self.persona.id, surface="reply")
+                        if not ok_burst:
+                            metrics.incr("outbound.suppressed", surface="burst", reason=why_burst[0])
+                            logger.warning(
+                                f"[guard] burst suppressed ({','.join(why_burst)}): {burst_text[:80]!r}")
+                            burst_text = None
                     if burst_text and ai_reply._similarity_ratio(burst_text, reply_text) < 0.5:
                         burst_delay = random.uniform(2.0, 5.0)
                         logger.debug(f"Burst in {burst_delay:.1f}s: '{burst_text[:60]}'")
@@ -4483,6 +4571,13 @@ class AIPersonaClient(discord.Client):
             follow_up = ai_data.get("reply")
             if follow_up and str(follow_up).strip() not in ("null", "None", ""):
                 follow_up = ai_reply.humanize(str(follow_up).strip())[:300]
+                ok_follow, why_follow = output_guard.validate_outbound(
+                    follow_up, persona_id=self.persona.id, surface="search")
+                if not ok_follow:
+                    metrics.incr("outbound.suppressed", surface="search", reason=why_follow[0])
+                    logger.warning(
+                        f"[guard] search follow-up suppressed ({','.join(why_follow)}): {follow_up[:80]!r}")
+                    return
                 if self.can_send(ch_id):
                     async with channel.typing():
                         await asyncio.sleep(random.uniform(1.0, 2.5))

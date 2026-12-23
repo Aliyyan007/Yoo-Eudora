@@ -16,13 +16,17 @@ from dotenv import load_dotenv
 
 from . import metrics
 
-# Load .env from config directory
+# Load .env from config directory. Skipped under test harnesses
+# (EUDORA_NO_ENV_FILE=1): conftest scrubs real secrets BEFORE any src
+# import, and an unconditional dotenv load re-injects them straight back
+# into os.environ — hydrating live tokens/keys into the test process.
 _ENV_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
     "config",
     ".env",
 )
-load_dotenv(_ENV_PATH)
+if os.getenv("EUDORA_NO_ENV_FILE") != "1":
+    load_dotenv(_ENV_PATH)
 
 # ── Key management ────────────────────────────────────────────────────────────
 

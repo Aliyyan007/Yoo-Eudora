@@ -222,7 +222,7 @@ TOOL_SCHEMAS: list[dict] = [
         "name": "list_scheduled", "description": "List active scheduled tasks.",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
-        "name": "stop_scheduled", "description": "Stop scheduled task(s) by id/label/channel; empty = stop all. For 'stop it'/'stop sending'.",
+        "name": "stop_scheduled", "description": "Stop scheduled task(s) by id/label/channel. Requires a non-empty query. For 'stop it'/'stop sending'.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
     {"type": "function", "function": {
         "name": "set_preference", "description": "Save an owner preference permanently, e.g. key=welcome_channel value=general.",
@@ -368,7 +368,7 @@ _CHAT_TOOL_SCHEMAS: list[dict] = [
         "name": "list_scheduled", "description": "List all active scheduled/timed tasks (owner only).",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
-        "name": "stop_scheduled", "description": "Stop scheduled task(s) by id/label/channel — empty query stops ALL. Use when owner says 'stop it'/'stop sending' (owner only).",
+        "name": "stop_scheduled", "description": "Stop scheduled task(s) by id/label/channel — requires a non-empty query. Use when owner says 'stop it'/'stop sending' (owner only).",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
     {"type": "function", "function": {
         "name": "set_preference", "description": "Save an owner preference that persists forever, e.g. key=welcome_channel value=general (owner only).",

@@ -234,6 +234,25 @@ class BumpScheduler:
         if not channel:
             return
 
+        # Cross-check the action engine's observed cooldown state. The
+        # engine parses the bump bots' own success/cooldown embeds — including
+        # bumps fired by OTHER server members or personas — so its
+        # next_bump_time is fresher than this scheduler's fire-time math.
+        # Firing inside a real cooldown posts a public "still on cooldown"
+        # error embed: wasted command + bot-like visibility.
+        guild = getattr(channel, "guild", None)
+        if guild is not None:
+            cooling_ids = self._engine_cooling_bot_ids(guild.id)
+            if cooling_ids:
+                filtered = [b for b in ready_bots if b[1] not in cooling_ids]
+                if len(filtered) != len(ready_bots):
+                    skipped = [b[0] for b in ready_bots if b[1] in cooling_ids]
+                    logger.info(
+                        f"Bump check: skipping {skipped} — engine-observed cooldown active")
+                ready_bots = filtered
+                if not ready_bots:
+                    return
+
         logger.info(f"=== Bump check: {len(ready_bots)} bot(s) ready: {[b[0] for b in ready_bots]} ===")
 
         successful = 0
@@ -280,6 +299,25 @@ class BumpScheduler:
             name, delta = next_info
             if delta > 0:
                 logger.info(f"Next bump: {name} in {delta / 60:.1f} min")
+
+    @staticmethod
+    def _engine_cooling_bot_ids(guild_id: int) -> set:
+        """Bot ids the action engine's bump_manager currently considers
+        cooling in this guild (from observed bump-bot response embeds)."""
+        try:
+            from datetime import datetime, timezone
+            from .action_engine.tools import bump_manager as bm
+            now = datetime.now(timezone.utc)
+            out = set()
+            for (gid, bot_id), state in getattr(bm, "_bump_state", {}).items():
+                if gid != guild_id:
+                    continue
+                nt = state.get("next_bump_time")
+                if nt is not None and nt > now:
+                    out.add(bot_id)
+            return out
+        except Exception:
+            return set()
 
     async def _get_bump_commands(self, channel) -> List:
         """Fetch and cache application commands from the channel."""

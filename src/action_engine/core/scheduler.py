@@ -63,14 +63,19 @@ class Scheduler:
             and isinstance(t.get("run_at"), (int, float))
         )
 
-    def _load(self) -> None:
+    async def _load(self) -> None:
         # Primary store is D1 server_state — data/*.json dies with the
         # container on Render's ephemeral FS. The file is a one-time
         # migration source + the JSON fallback when D1 is unreachable.
+        # The ASYNC d1 variant matters here: the sync wrapper blocks the
+        # caller for up to 30s on a wedged network path, and start() runs
+        # on the bot's event loop — that used to freeze the whole bot at
+        # boot/rotation. (A thread offload breaks virtual-clock tests and
+        # still strands the loop waiting on the thread.)
         raw = None
         try:
-            from src.ai.d1_memory import load_server_state
-            state = load_server_state(_STATE_KEY)
+            from src.ai.d1_memory import load_server_state_async
+            state = await load_server_state_async(_STATE_KEY)
             if isinstance(state, dict):
                 raw = state.get("tasks")
         except Exception:  # noqa: BLE001
@@ -122,7 +127,7 @@ class Scheduler:
         # READY refires / rebinding must not create duplicate tick loops.
         if self._job is not None and not self._job.done():
             return
-        self._load()
+        await self._load()
         now = time.time()
         for t in self.tasks.values():
             t.pop("_running", None)  # stale marker from a crash/rotation

@@ -233,6 +233,22 @@ class MessageCache:
 
         return "\n".join(lines)
 
+    def has_user_history(self, ch_id: str, author_id: str,
+                         older_than_s: float = 3600) -> bool:
+        """True when this author has a cached human message older than the
+        recent-participation window. Used to distinguish a genuinely new
+        speaker from someone returning after a quiet stretch."""
+        cutoff = time.time() - older_than_s
+        author_id = str(author_id)
+        with self._lock:
+            messages = list(self._cache.get(ch_id, []))
+        return any(
+            m.get("author_id") == author_id
+            and not m.get("is_bot")
+            and m.get("timestamp", 0) < cutoff
+            for m in messages
+        )
+
     def get_active_user_count(self, ch_id: str, window_minutes: int = 10, own_ids=None) -> int:
         """
         Count how many UNIQUE human users have sent messages in the last N minutes.

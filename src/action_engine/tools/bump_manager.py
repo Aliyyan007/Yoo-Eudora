@@ -162,15 +162,26 @@ async def bump_with_bot(
         # Wait for the bot to respond, then fetch the response message
         # to detect cooldown/success embeds. Bot embeds are often sent as
         # deferred updates, so they may not be in the MESSAGE_CREATE payload.
-        await asyncio.sleep(3)
+        # Poll rather than a single flat scan — a slow embed (>3s, common
+        # for deferred interaction updates) used to slip past the scan,
+        # leaving cooldown state stale and the auto-bump unscheduled. The
+        # passive on_message handler normally catches these anyway; this
+        # is the backup for when the response lands before the gateway
+        # dispatch is wired (fresh channel, cache miss).
         try:
             bot_user_id = int(application_id)
         except (TypeError, ValueError):
             bot_user_id = -1
         response_msg = None
-        async for m in ch.history(limit=5):
-            if m.author.id == bot_user_id and m.created_at > discord.utils.utcnow() - timedelta(seconds=30):
-                response_msg = m
+        fired_at = discord.utils.utcnow()
+        for _attempt in range(5):
+            await asyncio.sleep(2.5)
+            async for m in ch.history(limit=5):
+                if (m.author.id == bot_user_id
+                        and m.created_at > fired_at - timedelta(seconds=5)):
+                    response_msg = m
+                    break
+            if response_msg:
                 break
 
         if response_msg:

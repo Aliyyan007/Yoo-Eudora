@@ -15,8 +15,12 @@ from src.action_engine.utils.fuzzy import fuzzy_search
 
 
 def _owner_only(ctx: ToolContext) -> dict | None:
-    """Timed actions are owner-privileged — refuse anyone else."""
-    if settings.owner_ids and not settings.is_owner(ctx.author_id):
+    """Timed actions are owner-privileged — refuse anyone else.
+
+    Fail closed when no owner is configured: an empty OWNER_IDS must not
+    silently turn every user into a scheduler admin when these tools are
+    called outside the bridge's own permission gate."""
+    if not settings.owner_ids or not settings.is_owner(ctx.author_id):
         return {"error": "Only the owner can schedule actions."}
     return None
 
@@ -97,18 +101,20 @@ async def list_scheduled(ctx: ToolContext) -> dict:
 
 
 async def stop_scheduled(ctx: ToolContext, query: str = "") -> dict:
-    """Cancel scheduled task(s) by id, label, or channel name. Empty query
-    cancels ALL scheduled tasks. Owner-only."""
+    """Cancel scheduled task(s) by id, label, or channel name. An empty
+    query is refused — bulk deletion must never happen because a model
+    omitted one argument. Owner-only."""
     if e := _owner_only(ctx):
         return e
     from src.action_engine.core import scheduler as _sched_mod
     if _sched_mod.scheduler is None:
         return {"error": "Scheduler not running."}
     q = (query or "").strip().lower()
+    if not q:
+        return {"ok": False, "error": "Tell me which scheduled task to stop — I won't cancel all of them on an empty request.",
+                "tasks": (await list_scheduled(ctx)).get("tasks", [])}
 
     def _match(t: dict) -> bool:
-        if not q:
-            return True
         if t["id"] == q:
             return True
         blob = f"{t.get('label','')} {t.get('channel_name','')} {t.get('content','')}".lower()

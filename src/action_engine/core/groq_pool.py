@@ -18,8 +18,10 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from groq import AsyncGroq
+from groq import AuthenticationError as GroqAuthenticationError
 from groq import BadRequestError as GroqBadRequestError
 from groq import NotFoundError as GroqNotFoundError
+from groq import PermissionDeniedError as GroqPermissionDeniedError
 from groq import RateLimitError as GroqRateLimitError
 from loguru import logger
 
@@ -31,7 +33,20 @@ class _KeyState:
     key: str
     client: AsyncGroq
     cooling_until: float = 0.0
+    model_cooling_until: dict[str, float] = field(default_factory=dict)
     errors: int = 0
+
+    def unavailable_until(self, model: str | None = None) -> float:
+        """Soonest monotonic timestamp this key may serve `model`.
+
+        Groq quota is per key+model. `cooling_until` remains account-wide
+        state for auth/permission failures; RPM/TPD limit state lives in the
+        per-model map so a 120b cooldown need not idle the key on 20b.
+        """
+        until = self.cooling_until
+        if model:
+            until = max(until, self.model_cooling_until.get(model, 0.0))
+        return until
 
 
 async def _close_stream(stream) -> None:
@@ -67,23 +82,41 @@ class GroqPool:
         logger.info(f"GroqPool initialised with {len(self._states)} key(s).")
 
     # ------------------------------------------------------------------ #
-    def _next_ready(self) -> Optional[_KeyState]:
-        """Return the next non-cooling key (round-robin), or None if all cool."""
+    def _next_ready(self, model: str | None = None) -> Optional[_KeyState]:
+        """Return the next non-cooling key for `model` (round-robin)."""
         now = time.monotonic()
         n = len(self._states)
         for _ in range(n):
             st = self._states[self._idx % n]
             self._idx = (self._idx + 1) % n
-            if st.cooling_until <= now:
+            # Opportunistically prune expired per-model entries so long-lived
+            # processes don't accumulate one map key per model forever.
+            for m, ts in list(st.model_cooling_until.items()):
+                if ts <= now:
+                    st.model_cooling_until.pop(m, None)
+            if st.unavailable_until(model) <= now:
                 return st
         return None
 
-    async def _mark_cooling(self, st: _KeyState, seconds: float) -> None:
+    def _soonest_ready_wait(self, model: str | None = None) -> float:
+        """Seconds until the first key may serve `model` again."""
+        return min(
+            st.unavailable_until(model) for st in self._states
+        ) - time.monotonic()
+
+    async def _mark_cooling(self, st: _KeyState, seconds: float,
+                            model: str | None = None) -> None:
         async with self._lock:
-            st.cooling_until = time.monotonic() + seconds
+            until = time.monotonic() + seconds
+            if model:
+                st.model_cooling_until[model] = until
+                scope = f" on {model}"
+            else:
+                st.cooling_until = until
+                scope = ""
             st.errors += 1
             logger.warning(
-                f"Groq key #{self._states.index(st)+1} cooling {seconds:.0f}s "
+                f"Groq key #{self._states.index(st)+1} cooling {seconds:.0f}s{scope} "
                 f"(total errors: {st.errors})."
             )
 
@@ -107,12 +140,11 @@ class GroqPool:
         last_err: Exception | None = None
 
         for attempt in range(max_retries):
-            st = self._next_ready()
+            st = self._next_ready(model)
             if st is None:
-                # All keys cooling — wait for the soonest one.
-                wait = min(s.cooling_until for s in self._states) - time.monotonic()
-                wait = max(wait, 1.0)
-                logger.warning(f"All Groq keys cooling — waiting {wait:.0f}s.")
+                # All keys cooling for this model — wait for the soonest one.
+                wait = max(self._soonest_ready_wait(model), 1.0)
+                logger.warning(f"All Groq keys cooling on {model} — waiting {wait:.0f}s.")
                 await asyncio.sleep(wait)
                 continue
 
@@ -129,7 +161,10 @@ class GroqPool:
                     # Groq reject the payload on some models.
                     kwargs["tools"] = tools
                     kwargs["tool_choice"] = tool_choice
-                resp = await st.client.chat.completions.create(**kwargs)
+                resp = await asyncio.wait_for(
+                    st.client.chat.completions.create(**kwargs),
+                    timeout=settings.groq_request_timeout_s,
+                )
                 # reset error counter on success
                 st.errors = 0
                 return resp
@@ -140,7 +175,13 @@ class GroqPool:
                     retry_after = float(retry_after)
                 except (TypeError, ValueError):
                     retry_after = 30.0
-                await self._mark_cooling(st, retry_after)
+                await self._mark_cooling(st, retry_after, model=model)
+                last_err = e
+                continue
+            except (GroqAuthenticationError, GroqPermissionDeniedError) as e:
+                # Bad credentials/permissions are key-wide, unlike quota. Park
+                # only this key across all models and let the others serve.
+                await self._mark_cooling(st, 1800.0)
                 last_err = e
                 continue
             except GroqBadRequestError:
@@ -183,21 +224,23 @@ class GroqPool:
         last_err: Exception | None = None
 
         for attempt in range(max_retries):
-            st = self._next_ready()
+            st = self._next_ready(model)
             if st is None:
-                wait = min(s.cooling_until for s in self._states) - time.monotonic()
-                wait = max(wait, 1.0)
-                logger.warning(f"All Groq keys cooling — waiting {wait:.0f}s.")
+                wait = max(self._soonest_ready_wait(model), 1.0)
+                logger.warning(f"All Groq keys cooling on {model} — waiting {wait:.0f}s.")
                 await asyncio.sleep(wait)
                 continue
             try:
-                stream = await st.client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    stream=True,
-                    **extra,
+                stream = await asyncio.wait_for(
+                    st.client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        stream=True,
+                        **extra,
+                    ),
+                    timeout=settings.groq_request_timeout_s,
                 )
                 st.errors = 0
                 first = True
@@ -235,7 +278,11 @@ class GroqPool:
                     retry_after = float(retry_after)
                 except (TypeError, ValueError):
                     retry_after = 30.0
-                await self._mark_cooling(st, retry_after)
+                await self._mark_cooling(st, retry_after, model=model)
+                last_err = e
+                continue
+            except (GroqAuthenticationError, GroqPermissionDeniedError) as e:
+                await self._mark_cooling(st, 1800.0)
                 last_err = e
                 continue
             except GroqBadRequestError:
@@ -264,13 +311,13 @@ class GroqPool:
         for attempt in range(max_retries):
             st = self._next_ready()
             if st is None:
-                wait = min(s.cooling_until for s in self._states) - time.monotonic()
-                wait = max(wait, 1.0)
+                wait = max(self._soonest_ready_wait(), 1.0)
                 logger.warning(f"All Groq keys cooling — waiting {wait:.0f}s.")
                 await asyncio.sleep(wait)
                 continue
             try:
-                resp = await fn(st.client)
+                resp = await asyncio.wait_for(
+                    fn(st.client), timeout=settings.groq_request_timeout_s)
                 st.errors = 0
                 return resp
             except GroqRateLimitError as e:
@@ -280,6 +327,10 @@ class GroqPool:
                 except (TypeError, ValueError):
                     retry_after = 30.0
                 await self._mark_cooling(st, retry_after)
+                last_err = e
+                continue
+            except (GroqAuthenticationError, GroqPermissionDeniedError) as e:
+                await self._mark_cooling(st, 1800.0)
                 last_err = e
                 continue
             except GroqBadRequestError:

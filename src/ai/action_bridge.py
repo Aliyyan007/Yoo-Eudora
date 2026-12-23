@@ -588,7 +588,11 @@ class ActionWorker:
         )
         ctx.performed = []
         ctx.is_owner = _is_owner_id(author_id)
-        ctx.bot_getter = lambda: self.client
+        try:
+            from ..persona.manager import get_live_client as _get_live_client
+            ctx.bot_getter = lambda: _get_live_client() or self.client
+        except Exception:
+            ctx.bot_getter = lambda: self.client
         return ctx
 
     def _recent_context(self, channel) -> Optional[str]:
@@ -703,11 +707,6 @@ class ActionWorker:
         async def _job():
             try:
                 ctx = self._ctx_for(message.channel, message.author.id)
-                # Re-resolve the channel through the live client — the
-                # message's channel object can be stale post-rotation.
-                _get_ch = getattr(self.client, "get_channel", None)
-                live_ch = (_get_ch(message.channel.id)
-                           if callable(_get_ch) else None) or message.channel
                 # No typing wrapper for exec actions — the run can take
                 # 10-30s and its output usually lands in a DIFFERENT channel,
                 # so the request channel would show a long 'typing…' with
@@ -744,17 +743,27 @@ class ActionWorker:
             _get_ch = getattr(self.client, "get_channel", None)
             live_ch = (_get_ch(message.channel.id)
                        if callable(_get_ch) else None) or message.channel
+            # Retry ONLY when the typing indicator itself couldn't start —
+            # re-running after the agent already fired would double-execute
+            # the lookup (double tool calls, double LLM cost).
+            ran = False
             try:
                 async with live_ch.typing():
+                    ran = True
                     answer = await self._run_agent(
                         ctx, trigger_text, self._INFO_CATS, CHAT_MODE, "info",
                         speaker_name=message.author.display_name,
                         context=context, delay=False)
             except Exception:
-                answer = await self._run_agent(
-                    ctx, trigger_text, self._INFO_CATS, CHAT_MODE, "info",
-                    speaker_name=message.author.display_name,
-                    context=context, delay=False)
+                if ran:
+                    # Typing teardown hiccup after the single run — never
+                    # re-run; treat as no enrichment.
+                    answer = None
+                else:
+                    answer = await self._run_agent(
+                        ctx, trigger_text, self._INFO_CATS, CHAT_MODE, "info",
+                        speaker_name=message.author.display_name,
+                        context=context, delay=False)
             if answer and not _is_sentinel(answer):
                 return answer
             return None

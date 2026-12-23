@@ -126,6 +126,95 @@ class ProactiveMessenger:
         # NOTE: called for bot msgs too — human-only interaction marking
         # happens in discord_client's `not author.bot` tracking block
 
+    async def _send_engagement(self, channel, kind: str, message: str,
+                               *, ping_kind: str = "", pinged_user=None,
+                               last_human_ts: float = 0.0):
+        """Shared final pipeline for every proactive engagement send.
+
+        All proactive senders use the same ordering: sleep/daily-cap gate →
+        stale-wall sweep → atomic slot reservation → settle/typing → send →
+        commit → post-send bookkeeping. Ping cooldowns are deliberately
+        recorded only after the Discord send lands; otherwise a rejected
+        reservation or network failure burns a ping the channel never saw.
+        """
+        ch_id = str(channel.id)
+        pid = _persona_id(self.client)
+        try:
+            from .ai import sleep_schedule
+            if sleep_schedule.is_asleep(pid):
+                logger.debug(f"[engage] #{channel.name} asleep — skipping {kind}")
+                return None
+        except Exception:
+            pass
+        try:
+            if hasattr(self.client, "can_send") and not self.client.can_send(ch_id):
+                logger.debug(f"[engage] #{channel.name} daily cap — skipping {kind}")
+                return None
+        except Exception:
+            pass
+
+        eng_log = get_engagement_log()
+        history_msgs = self.client.history_cache.get(ch_id)
+        await eng_log.sweep_before_send(channel, self.client.user,
+                                        history_msgs=history_msgs)
+        if not eng_log.can_send_engagement(
+                ch_id, last_human_ts=last_human_ts,
+                history_msgs=history_msgs, bot_user=self.client.user):
+            logger.debug(f"[engage] #{channel.name} gated — skipping {kind}")
+            return None
+
+        reservation = await eng_log.acquire_send_slot(
+            ch_id, last_human_ts=last_human_ts,
+            history_msgs=history_msgs, bot_user=self.client.user)
+        if reservation is None:
+            logger.debug(f"[engage] #{channel.name} reservation lost — skipping {kind}")
+            return None
+
+        try:
+            # If the sweep just deleted stale lines, let the channel breathe a
+            # moment — old msgs vanishing the same second a new one appears is a tell
+            if eng_log.seconds_since_delete(ch_id) < 45:
+                await asyncio.sleep(random.uniform(8, 30))
+
+            typing_dur = human_timing.typing_seconds(message, persona_id=pid)
+            async with channel.typing():
+                await asyncio.sleep(typing_dur)
+            sent = await channel.send(message)
+            reservation.commit(sent, kind=kind)
+
+            try:
+                if hasattr(self.client, "record_send"):
+                    self.client.record_send(ch_id)
+            except Exception:
+                pass
+
+            loop = asyncio.get_running_loop()
+            ping_ctrl = get_ping_controller()
+            try:
+                if ping_kind == "role":
+                    await loop.run_in_executor(None, ping_ctrl.record_role_ping, ch_id)
+                elif ping_kind == "here":
+                    await loop.run_in_executor(None, ping_ctrl.record_here_ping, ch_id)
+                elif ping_kind == "user" and pinged_user is not None:
+                    await loop.run_in_executor(
+                        None, lambda: ping_ctrl.record_user_ping(
+                            ch_id, user_id=pinged_user.id))
+                    if hasattr(self.client, 'conversation_tracker'):
+                        self.client.conversation_tracker.setdefault(ch_id, {})[
+                            str(pinged_user.id)] = time.time()
+            except Exception as e:
+                logger.debug(f"[engage] ping bookkeeping failed after send: {e}")
+
+            if _invites_response(message, pinged_user):
+                get_re_engagement_tracker().record_bot_message(ch_id)
+            logger.info(f"{kind} engagement in #{channel.name}: {message}")
+            return sent
+        except Exception as e:
+            logger.warning(f"Failed to send {kind} engagement in #{channel.name}: {e}")
+            return None
+        finally:
+            reservation.abort()
+
     async def _last_seen(self, channel_id: int) -> float:
         """Real last-activity timestamp for a channel. A fresh client has an
         empty last_activity — without this every channel reads as dead-forever
@@ -227,18 +316,6 @@ class ProactiveMessenger:
 
         ch_id = str(channel_id)
         eng_log = get_engagement_log()
-        # Sweep stale unanswered engagement messages BEFORE the gate — if the
-        # wall is over cap, gating first would return early and the stale
-        # messages would never get cleaned (deadlock: blocked AND never drained)
-        await eng_log.sweep_before_send(channel, self.client.user,
-                                        history_msgs=self.client.history_cache.get(ch_id))
-        # Unified gate: paused / shared per-channel send cooldown / wall full
-        if not eng_log.can_send_engagement(ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-                                            history_msgs=self.client.history_cache.get(ch_id),
-                                            bot_user=self.client.user):
-            logger.debug(f"[engage] #{channel.name} gated — skipping revive")
-            return False
-
         ping_ctrl = get_ping_controller()
         loop = asyncio.get_running_loop()
 
@@ -291,46 +368,19 @@ class ProactiveMessenger:
         message = ping_prefix + _fallback_or(message, pid, "dead", ch_id)
 
         if role and ping_prefix.startswith("<@&"):
-            await loop.run_in_executor(None, ping_ctrl.record_role_ping, ch_id)
+            ping_kind = "role"
         elif ping_prefix.startswith("@here"):
-            await loop.run_in_executor(None, ping_ctrl.record_here_ping, ch_id)
+            ping_kind = "here"
         elif pinged_user:
-            await loop.run_in_executor(
-                None, lambda: ping_ctrl.record_user_ping(ch_id, user_id=pinged_user.id))
-            if hasattr(self.client, 'conversation_tracker'):
-                if ch_id not in self.client.conversation_tracker:
-                    self.client.conversation_tracker[ch_id] = {}
-                self.client.conversation_tracker[ch_id][str(pinged_user.id)] = time.time()
+            ping_kind = "user"
+        else:
+            ping_kind = ""
 
-        # Atomically reserve the shared engagement slot immediately before
-        # the visible typing/send sequence. Generation above can lose the
-        # race harmlessly; clustered posts can't slip through the gate.
-        reservation = await eng_log.acquire_send_slot(
-            ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-            history_msgs=self.client.history_cache.get(ch_id),
-            bot_user=self.client.user)
-        if reservation is None:
-            logger.debug(f"[engage] #{channel.name} reservation lost — skipping revive")
-            return False
-
-        try:
-            # If the sweep just deleted stale lines, let the channel breathe a
-            # moment — old msgs vanishing the same second a new one appears is a tell
-            if eng_log.seconds_since_delete(ch_id) < 45:
-                await asyncio.sleep(random.uniform(8, 30))
-
-            # Send with typing simulation (proportional to message length)
-            typing_dur = human_timing.typing_seconds(message, persona_id=pid)
-            async with channel.typing():
-                await asyncio.sleep(typing_dur)
-            sent = await channel.send(message)
-            reservation.commit(sent, kind="revive")
-            if _invites_response(message, pinged_user):
-                get_re_engagement_tracker().record_bot_message(ch_id)
-            logger.info(f"Revived dead chat in #{channel.name}: {message}")
-            return True
-        finally:
-            reservation.abort()
+        sent = await self._send_engagement(
+            channel, "revive", message,
+            ping_kind=ping_kind, pinged_user=pinged_user,
+            last_human_ts=self.last_activity.get(ch_id, 0))
+        return sent is not None
 
     async def _send_random_chat(self, channel_id: int):
         """Send a spontaneous message to a channel (no ping role).
@@ -346,15 +396,6 @@ class ProactiveMessenger:
                 return
 
         ch_id = str(channel_id)
-        eng_log = get_engagement_log()
-        await eng_log.sweep_before_send(channel, self.client.user,
-                                        history_msgs=self.client.history_cache.get(ch_id))
-        if not eng_log.can_send_engagement(ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-                                            history_msgs=self.client.history_cache.get(ch_id),
-                                            bot_user=self.client.user):
-            logger.debug(f"[engage] #{channel.name} gated — skipping auto-chat")
-            return
-
         loop = asyncio.get_running_loop()
         pid = _persona_id(self.client)
         topic = await loop.run_in_executor(
@@ -367,30 +408,9 @@ class ProactiveMessenger:
         )
         message = _fallback_or(message, pid, "chat", ch_id)
 
-        reservation = await eng_log.acquire_send_slot(
-            ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-            history_msgs=self.client.history_cache.get(ch_id),
-            bot_user=self.client.user)
-        if reservation is None:
-            logger.debug(f"[engage] #{channel.name} reservation lost — skipping auto-chat")
-            return
-
-        try:
-            # Settle gap after a sweep delete
-            if eng_log.seconds_since_delete(ch_id) < 45:
-                await asyncio.sleep(random.uniform(8, 30))
-
-            # Send with typing simulation (proportional)
-            typing_dur = human_timing.typing_seconds(message, persona_id=pid)
-            async with channel.typing():
-                await asyncio.sleep(typing_dur)
-            sent = await channel.send(message)
-            reservation.commit(sent, kind="auto_chat")
-            if _invites_response(message):
-                get_re_engagement_tracker().record_bot_message(ch_id)
-            logger.info(f"Random auto-chat in #{channel.name}: {message}")
-        finally:
-            reservation.abort()
+        await self._send_engagement(
+            channel, "auto_chat", message,
+            last_human_ts=self.last_activity.get(ch_id, 0))
 
     async def send_post_bump_messages(self):
         """Send an engagement message after a bump batch to boost chat
@@ -402,7 +422,6 @@ class ProactiveMessenger:
         if random.random() < 0.3:
             return
 
-        eng_log = get_engagement_log()
         eligible = []
         for channel_id in self.channel_ids:
             channel = self.client.get_channel(channel_id)
@@ -427,15 +446,6 @@ class ProactiveMessenger:
         # not bump→+10s→engagement on a fixed cadence
         await asyncio.sleep(random.uniform(30, 300))
 
-        # Clean stale unanswered engagement first; unified gate after
-        await eng_log.sweep_before_send(channel, self.client.user,
-                                        history_msgs=self.client.history_cache.get(ch_id))
-        if not eng_log.can_send_engagement(ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-                                            history_msgs=self.client.history_cache.get(ch_id),
-                                            bot_user=self.client.user):
-            logger.debug(f"[engage] #{channel.name} gated — skipping post-bump")
-            return
-
         loop = asyncio.get_running_loop()
         pid = _persona_id(self.client)
         topic = await loop.run_in_executor(
@@ -448,30 +458,9 @@ class ProactiveMessenger:
         )
         msg = _fallback_or(msg, pid, "bump", ch_id)
 
-        reservation = await eng_log.acquire_send_slot(
-            ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-            history_msgs=self.client.history_cache.get(ch_id),
-            bot_user=self.client.user)
-        if reservation is None:
-            logger.debug(f"[engage] #{channel.name} reservation lost — skipping post-bump")
-            return
-
-        try:
-            # Settle gap after a sweep delete
-            if eng_log.seconds_since_delete(ch_id) < 45:
-                await asyncio.sleep(random.uniform(8, 30))
-
-            async with channel.typing():
-                await asyncio.sleep(human_timing.typing_seconds(msg, persona_id=pid))
-            sent = await channel.send(msg)
-            reservation.commit(sent, kind="post_bump")
-            if _invites_response(msg):
-                get_re_engagement_tracker().record_bot_message(ch_id)
-            logger.info(f"Post-bump message in #{channel.name}: {msg}")
-        except Exception as e:
-            logger.warning(f"Failed to send post-bump message: {e}")
-        finally:
-            reservation.abort()
+        await self._send_engagement(
+            channel, "post_bump", msg,
+            last_human_ts=self.last_activity.get(ch_id, 0))
 
     async def proactive_loop(self):
         """
@@ -493,6 +482,16 @@ class ProactiveMessenger:
 
             if time.time() < self._warmup_until:
                 continue  # still settling in — no posting right after login
+
+            # Presence says asleep; a spontaneous conversation opener at 4am
+            # contradicts it. The monitor loop already gates — this loop needs
+            # the same circadian boundary before paying for scans/LLM calls.
+            try:
+                from .ai import sleep_schedule
+                if sleep_schedule.is_asleep(_persona_id(self.client)):
+                    continue
+            except Exception:
+                pass
 
             try:
                 # Find the most active channel across all guilds
@@ -526,41 +525,11 @@ class ProactiveMessenger:
                 )
                 msg = _fallback_or(msg, pid, "chat", ch_id)
 
-                # Clean stale engagement first; unified gate decides
-                eng_log = get_engagement_log()
-                await eng_log.sweep_before_send(best_ch, self.client.user,
-                                                history_msgs=self.client.history_cache.get(ch_id))
-                if not eng_log.can_send_engagement(ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-                                            history_msgs=self.client.history_cache.get(ch_id),
-                                            bot_user=self.client.user):
-                    logger.debug(f"[engage] #{best_ch.name} gated — skipping proactive")
-                    continue
-
-                reservation = await eng_log.acquire_send_slot(
-                    ch_id, last_human_ts=self.last_activity.get(ch_id, 0),
-                    history_msgs=self.client.history_cache.get(ch_id),
-                    bot_user=self.client.user)
-                if reservation is None:
-                    logger.debug(f"[engage] #{best_ch.name} reservation lost — skipping proactive")
-                    continue
-
-                try:
-                    # Settle gap after a sweep delete
-                    if eng_log.seconds_since_delete(ch_id) < 45:
-                        await asyncio.sleep(random.uniform(8, 30))
-
-                    # Send with typing simulation (proportional)
-                    typing_dur = human_timing.typing_seconds(msg, persona_id=pid)
-                    async with best_ch.typing():
-                        await asyncio.sleep(typing_dur)
-                    sent = await best_ch.send(msg)
-                    reservation.commit(sent, kind="proactive")
-                    if _invites_response(msg):
-                        get_re_engagement_tracker().record_bot_message(ch_id)
+                sent = await self._send_engagement(
+                    best_ch, "proactive", msg,
+                    last_human_ts=self.last_activity.get(ch_id, 0))
+                if sent is not None:
                     self.last_proactive = time.time()
-                    logger.info(f"Proactive message in #{best_ch.name}: {msg}")
-                finally:
-                    reservation.abort()
 
             except Exception as e:
                 logger.warning(f"Proactive loop error: {e}")

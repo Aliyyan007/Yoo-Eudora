@@ -30,7 +30,7 @@ import discord
 from loguru import logger
 
 from .llm import call_fast
-from . import prompts
+from . import output_guard, prompts
 from .channel_nature import get_cached_nature
 from .server_directory import ground_channel_mentions
 
@@ -111,6 +111,18 @@ class WelcomeSystem:
             except Exception:
                 pass
 
+            # Presence consistency: asleep personas do not notice joins or
+            # greet people at 4am. This must run before cooldown claims — a
+            # skipped asleep greeting must not burn the user's welcome slot.
+            try:
+                from . import sleep_schedule
+                pid = getattr(getattr(client, "persona", None), "id", "") or ""
+                if sleep_schedule.is_asleep(pid):
+                    logger.debug(f"[welcome] asleep — not greeting {member} in '{guild.name}'")
+                    return
+            except Exception:
+                pass
+
             # 1 & 2 — cooldown checks
             if not self._should_greet(user_id, guild_id):
                 logger.debug(
@@ -158,10 +170,13 @@ class WelcomeSystem:
                     f"[welcome] LLM failed for {member} in '{guild.name}', "
                     f"using fallback"
                 )
+                pings_enabled = getattr(
+                    getattr(client, "proactive_messenger", None), "pings_enabled", True)
+                member_ref = member.mention if pings_enabled else member.display_name
                 fallback_msg = (
-                    f"yo {member.mention}, welcome to {guild.name}"
+                    f"yo {member_ref}, welcome to {guild.name}"
                 )
-                await self._send_greeting(channel, fallback_msg)
+                await self._send_greeting(channel, fallback_msg, client=client)
                 self._mark_greeted(user_id, guild_id)
                 return
 
@@ -182,14 +197,17 @@ class WelcomeSystem:
             message = decision.get("message") or ""
             # Drop invented channel refs — an empty result falls back to the
             # plain greeting below.
+            pings_enabled = getattr(
+                getattr(client, "proactive_messenger", None), "pings_enabled", True)
+            member_ref = member.mention if pings_enabled else member.display_name
             message = ground_channel_mentions(message, guild)
-            message = self._inject_mention(message, member)
+            message = self._inject_mention(message, member, ping=pings_enabled)
 
             if not message.strip():
-                message = f"yo {member.mention}, welcome to {guild.name}"
+                message = f"yo {member_ref}, welcome to {guild.name}"
 
             # 5 — send with human-like delay
-            await self._send_greeting(target_channel, message)
+            await self._send_greeting(target_channel, message, client=client)
 
             # 6 — record
             self._mark_greeted(user_id, guild_id)
@@ -514,7 +532,7 @@ Decide how to welcome them and respond with the JSON plan."""
     # ── Sending ───────────────────────────────────────────────────────────────
 
     async def _send_greeting(self, channel: discord.TextChannel,
-                             message: str) -> None:
+                             message: str, client: discord.Client = None) -> None:
         """
         Send a greeting with human-like behaviour:
         - wait 10-30 seconds before sending (don't greet instantly)
@@ -522,6 +540,33 @@ Decide how to welcome them and respond with the JSON plan."""
         - never raise on failure
         """
         try:
+            # Re-check the circadian boundary after generation: joins often
+            # sit in an LLM/typing pipeline long enough for the persona to
+            # have gone to bed in the meantime.
+            try:
+                from . import sleep_schedule
+                pid = getattr(getattr(client, "persona", None), "id", "") or ""
+                if sleep_schedule.is_asleep(pid):
+                    return
+            except Exception:
+                pass
+
+            ch_id = str(getattr(channel, "id", ""))
+            if client is not None and hasattr(client, "can_send"):
+                try:
+                    if not client.can_send(ch_id):
+                        return
+                except Exception:
+                    pass
+
+            persona_id = getattr(getattr(client, "persona", None), "id", "") or ""
+            ok, why = output_guard.validate_outbound(
+                message, persona_id=persona_id, surface="proactive")
+            if not ok:
+                logger.warning(
+                    f"[welcome] greeting suppressed ({','.join(why)}): {message[:80]!r}")
+                return
+
             # Human-like delay — she notices someone joined, wanders over,
             # THEN greets. Not instant.
             delay = random.uniform(15, 45)
@@ -537,25 +582,33 @@ Decide how to welcome them and respond with the JSON plan."""
                 pass
 
             await channel.send(message)
+            if client is not None and hasattr(client, "record_send"):
+                try:
+                    client.record_send(ch_id)
+                except Exception:
+                    pass
         except Exception as exc:
             logger.exception(f"[welcome] failed to send greeting: {exc}")
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _inject_mention(message: str, member: discord.Member) -> str:
+    def _inject_mention(message: str, member: discord.Member, ping: bool = True) -> str:
         """
-        Ensure the new member is mentioned in the greeting.
+        Ensure the new member is referenced in the greeting.
 
-        If the LLM already included a mention, leave it. Otherwise prepend
-        a casual mention so the new member gets pinged.
+        If the LLM already included a mention, leave it. Otherwise append a
+        casual mention so the new member gets pinged. When the owner has
+        disabled pings, strip mention tokens and use plain text instead.
         """
+        if not ping:
+            return re.sub(r"<@!?\d+>", "", message or "").strip()
         if not message:
             return f"yo {member.mention}"
         # crude check for an existing mention
         if "<@" in message or member.mention in message:
             return message
-        # Prepend the mention naturally
+        # Append the mention naturally
         return f"{message} {member.mention}".strip()
 
 

@@ -45,6 +45,22 @@ _FAST_CRASH_S = 120
 # the "service running, bots never online" failure. Fail it fast instead.
 _CONNECT_WATCHDOG_S = int(os.getenv("CONNECT_WATCHDOG_S", "120"))
 
+# Deferred work (auto-bump timers, scheduled jobs) can outlive the client
+# whose message created it. The supervisor publishes the currently-connected
+# client here so those timers rebind after rotation instead of firing on a
+# closed connection.
+_live_client = None
+
+
+def get_live_client():
+    """The currently-connected persona client, or None during offline gaps."""
+    return _live_client
+
+
+def _set_live_client(client) -> None:
+    global _live_client
+    _live_client = client
+
 
 def _fail_hint(exc: BaseException) -> str:
     """Attach an actionable hint to a connect/crash error so a Discord-side
@@ -126,6 +142,7 @@ class PersonaSupervisor:
         runtime.activate(profile)
         client, run_coro = await self._factory(profile)
         self._client = client
+        _set_live_client(client)
         self._run_task = asyncio.create_task(run_coro, name=f"persona:{profile.id}")
         return self._run_task
 
@@ -157,6 +174,8 @@ class PersonaSupervisor:
     async def _stop_account(self) -> None:
         client, task = self._client, self._run_task
         self._client = self._run_task = None
+        if client is not None and get_live_client() is client:
+            _set_live_client(None)
         if client is not None:
             try:
                 await client.teardown()     # cancel loops, leave voice cleanly

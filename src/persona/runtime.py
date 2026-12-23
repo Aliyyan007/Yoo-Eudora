@@ -97,18 +97,47 @@ def activate(profile: PersonaProfile) -> PersonaProfile:
 #  Registry — persona_id -> discord user identity
 # ─────────────────────────────────────────────────────────────────────────
 
+# The registry is read on the message hot path to recognise sibling persona
+# accounts. It changes only on activation, so a short-lived cache avoids a
+# disk read for every inbound message without meaningfully delaying rotation
+# updates. Keyed by path because tests monkeypatch the store location.
+_REGISTRY_CACHE = {"path": None, "at": 0.0, "data": {}}
+_REGISTRY_CACHE_TTL_S = 2.0
+
+
+def _read_registry() -> dict:
+    now = time.monotonic()
+    if (_REGISTRY_CACHE["path"] == _REGISTRY_FILE
+            and now - _REGISTRY_CACHE["at"] < _REGISTRY_CACHE_TTL_S):
+        return dict(_REGISTRY_CACHE["data"])
+    data = _read_json(_REGISTRY_FILE, {})
+    if not isinstance(data, dict):
+        data = {}
+    _REGISTRY_CACHE.update({"path": _REGISTRY_FILE, "at": now, "data": dict(data)})
+    return data
+
+
+def _write_registry(reg: dict) -> None:
+    _atomic_write(_REGISTRY_FILE, reg)
+    _REGISTRY_CACHE.update({
+        "path": _REGISTRY_FILE,
+        "at": time.monotonic(),
+        "data": dict(reg),
+    })
+
+
 def register_self(user_id: int, display_name: str = "") -> None:
     """Called each activation once the account is ready — records this
     persona's Discord user id so OTHER personas can spot messages aimed
     at this account while it's offline."""
-    reg = _read_json(_REGISTRY_FILE, {})
+    reg = _read_registry()
     reg[_active.id] = {"user_id": int(user_id), "name": display_name or _active.name}
-    _atomic_write(_REGISTRY_FILE, reg)
+    _write_registry(reg)
 
 
 def other_persona_ids() -> Dict[int, str]:
     """user_id -> persona_id for every persona EXCEPT the active one."""
-    reg = _read_json(_REGISTRY_FILE, {})
+    reg = _read_registry()
     return {
         int(v["user_id"]): pid
         for pid, v in reg.items()
@@ -119,7 +148,7 @@ def other_persona_ids() -> Dict[int, str]:
 def own_user_ids() -> List[int]:
     """ALL known persona user ids — used by engagement sweep so any
     persona's stale engagement messages count toward the channel wall."""
-    reg = _read_json(_REGISTRY_FILE, {})
+    reg = _read_registry()
     return [int(v["user_id"]) for v in reg.values() if v.get("user_id")]
 
 

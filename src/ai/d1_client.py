@@ -28,6 +28,10 @@ def _load_env():
     creds = {k: os.environ[k].strip() for k in keys if os.environ.get(k, "").strip()}
     if len(creds) == len(keys):
         return creds
+    # Test harnesses scrub the env and must not re-hydrate real D1 creds
+    # from the file — a test that "reaches" D1 is a test-isolation breach.
+    if os.getenv("EUDORA_NO_ENV_FILE") == "1":
+        return creds
     env_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
         "config", ".env"
