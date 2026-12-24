@@ -93,6 +93,10 @@ class SimWorld:
         w.pool, w._orig_get_pool = install_pool_fake(w.llm)
 
         from src.discord_client import AIPersonaClient
+        # The addressee tracker is a process-wide singleton — without a
+        # reset, one test's dyads leak into the next test's verdicts.
+        from src.ai.addressee import get_tracker as _get_addr
+        _get_addr().clear()
         profile = _test_persona(persona)
         client = AIPersonaClient(persona=profile)
         w.client = client

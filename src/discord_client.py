@@ -58,6 +58,7 @@ from .ai.conversational_initiative import (
 )
 from .ai.welcome_system import get_welcome_system
 from .ai.social_dynamics import AmbientSignals, ambient_reply_chance
+from .ai.addressee import get_tracker as get_addressee_tracker
 from .ai import metrics
 from .channel_scanner import (
     can_speak_in, is_skip_channel,
@@ -538,6 +539,12 @@ class AIPersonaClient(discord.Client):
 
         # Message cache with TTL (3 days general, 2 months important)
         self.msg_cache = get_cache()
+
+        # Addressee resolution — structural multi-party thread tracking so
+        # open messages inside someone else's dyad don't get answered as if
+        # they were meant for us. Process-wide singleton: the conversation
+        # structure survives persona rotation.
+        self.addressee = get_addressee_tracker()
 
         # VC (Voice Channel) manager (legacy — for text-based VC join/leave detection)
         self.vc_manager = get_vc_manager()
@@ -1937,6 +1944,7 @@ class AIPersonaClient(discord.Client):
                 is_bot=True,
                 message_id=message.id,
             )
+            self._observe_turn(message, ch_id, is_bot_side=True)
             return
 
         # Dedup
@@ -2087,12 +2095,18 @@ class AIPersonaClient(discord.Client):
 
             # ── Track unanswered questions ────────────────────────────────
             # If this message contains a question, track it so the bot can
-            # answer it later (e.g., if the bot missed it and then gets mentioned)
+            # answer it later (e.g., if the bot missed it and then gets mentioned).
+            # Questions inside a FOREIGN thread are not room questions —
+            # "you single?" flowing between two other people must not
+            # resurface as something for us to answer on the next mention.
             if is_question(message.content):
-                self.unanswered_tracker.record_question(
-                    ch_id, message.content, message.author.display_name,
-                    message.id, author_id=message.author.id
-                )
+                _tv = self._thread_verdict(
+                    message, ch_id, self.user in message.mentions)
+                if not _tv.foreign:
+                    self.unanswered_tracker.record_question(
+                        ch_id, message.content, message.author.display_name,
+                        message.id, author_id=message.author.id
+                    )
 
             # ── Re-engagement tracking ────────────────────────────────────
             # Record that a human replied (so we don't re-engage
@@ -2191,6 +2205,10 @@ class AIPersonaClient(discord.Client):
             is_bot=is_machine_msg,
             message_id=message.id,
         )
+
+        # Structural turn feed — bots and sibling personas count as
+        # bot-side observers, never as human dyad participants.
+        self._observe_turn(message, ch_id, is_bot_side=is_machine_msg)
 
         # Periodic cleanup of expired messages (every 30 min)
         if self.msg_cache.should_cleanup():
@@ -2325,6 +2343,141 @@ class AIPersonaClient(discord.Client):
             if m.id == ref_id:
                 return m.author == self.user
         return False
+
+    # ── Addressee structure: direction extraction + turn feeding ──────────
+
+    # Names that double as ordinary words — never treated as vocatives.
+    _VOCATIVE_STOPWORDS = {
+        "you", "the", "and", "for", "that", "this", "what", "how", "are",
+        "not", "yes", "yeah", "lol", "haha", "okay", "bro", "man", "dude",
+        "well", "sure", "nah", "yep", "nope", "cool", "nice", "true",
+        "really", "wait", "look", "listen", "hey", "hello", "guys",
+    }
+
+    def _vocative_targets(self, message: discord.Message) -> Set[int]:
+        """Member ids addressed by NAME in vocative position: the start of
+        the message, optionally behind a greeting/discourse marker
+        ("hey! mr. alien", "yo sherry", "ok bob listen").
+
+        Mid-message names are third-person references ("did you see what
+        sherry posted") and are deliberately NOT counted — treating them as
+        vocatives would glue random chatter into phantom threads."""
+        content = (message.content or "").strip()
+        if not content or len(content) > 120:
+            return set()   # long messages — names are topical, not vocative
+        txt = content.lower()
+        lead = re.sub(
+            r"^(?:(?:hey+|hi+|hello+|yo+|sup|hiya|ok(?:ay)?|so+|well+|omg|"
+            r"dude|bro|bruh|mate|man|listen|look|wait|oh+|ah+|eh|like|"
+            r"actually|honestly|fr)[\s,!.~]+)+",
+            "", txt)
+        if not lead:
+            return set()
+        guild = getattr(message, "guild", None)
+        members = getattr(guild, "members", None) or []
+        out = set()
+        for m in members:
+            mid = getattr(m, "id", None)
+            if mid is None or mid == message.author.id:
+                continue
+            names = {
+                (getattr(m, "display_name", "") or "").lower(),
+                (getattr(m, "name", "") or "").lower(),
+            }
+            for n in names:
+                if len(n) < 3 or n in self._VOCATIVE_STOPWORDS:
+                    continue
+                if lead.startswith(n) and (
+                        len(lead) == len(n)
+                        or not lead[len(n)].isalnum()):
+                    out.add(mid)
+                    break
+        return out
+
+    def _direction_targets(self, message: discord.Message,
+                           ch_id: str) -> Set[int]:
+        """Who this message is explicitly directed AT: @mentions, the
+        reply-button target's author, or vocative names. This is the
+        directedness signal the addressee tracker runs on — the exact same
+        signal a human reader uses first."""
+        directed = {u.id for u in getattr(message, "mentions", []) or []}
+        ref = getattr(message, "reference", None)
+        if ref is not None:
+            resolved = getattr(ref, "resolved", None)
+            ref_author = getattr(resolved, "author", None)
+            if ref_author is not None:
+                directed.add(ref_author.id)
+            else:
+                ref_id = getattr(ref, "message_id", None)
+                if ref_id is not None:
+                    for m in self.history_cache.get(ch_id, deque()):
+                        if m.id == ref_id:
+                            directed.add(m.author.id)
+                            break
+        directed |= self._vocative_targets(message)
+        return directed
+
+    def _observe_turn(self, message: discord.Message, ch_id: str,
+                      is_bot_side: bool) -> None:
+        """Feed one message into the structural tracker. Every message in
+        the channel must pass through here — human, bot, or our own — or
+        the dyad picture is incomplete."""
+        try:
+            ts = message.created_at.timestamp() if message.created_at \
+                else time.time()
+            self.addressee.observe(
+                ch_id,
+                message.author.id,
+                ts,
+                directed_at=self._direction_targets(message, ch_id),
+                content=message.clean_content or message.content or "",
+                is_bot_side=is_bot_side,
+                message_id=message.id,
+            )
+        except Exception as exc:  # noqa: BLE001 — never break the hot path
+            logger.debug(f"[addressee] observe failed: {exc}")
+
+    def _thread_verdict(self, message: discord.Message, ch_id: str,
+                        mentions_bot: bool):
+        """Resolve who this message is really for, structurally. Explicit
+        invocation (mention / reply-to-us / our name anywhere) always
+        escapes thread binding. Runs on every message in the hot path —
+        any failure must degrade to open-floor, never kill processing."""
+        from .ai.addressee import Verdict
+        try:
+            # self.user.id must ALWAYS count as bot-side even when the
+            # persona registry hasn't published us yet (early boot,
+            # rotation gap) — otherwise our own mention vocatives look
+            # like foreign threads.
+            own_ids = set(_own_persona_ids())
+            if self.user is not None:
+                own_ids.add(self.user.id)
+            directed = self._direction_targets(message, ch_id)
+            own_names = {
+                (self.user.display_name or "").lower(),
+                (self.user.name or "").lower(),
+                (self.persona.name or "").lower(),
+            }
+            txt_low = (message.content or "").lower()
+            name_invoked = any(
+                len(n) >= 3 and re.search(r"\b" + re.escape(n) + r"\b", txt_low)
+                for n in own_names)
+            invokes = (mentions_bot
+                       or bool(directed & own_ids)
+                       or self._reply_to_us(message, ch_id)
+                       or name_invoked)
+            return self.addressee.resolve(
+                ch_id,
+                message.author.id,
+                message.content or "",
+                time.time(),
+                invokes_bot=invokes,
+                bot_ids=own_ids,
+                exclude_mid=message.id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[addressee] verdict failed open: {exc}")
+            return Verdict("open", "error-fallback")
 
     def _delayed_standalone_react(self, message: discord.Message, ambient: bool = False):
         """Coroutine: react to a message we're NOT replying to, the way a
@@ -2557,7 +2710,19 @@ class AIPersonaClient(discord.Client):
                 # The reply is to someone else, not us
                 return False, "addressed-to-other-user (reply)"
 
-        # ── 2b. Wrap-quiet window — we just closed out a long conversation
+        # ── 2b. Foreign-thread suppression (addressee resolution) ────────
+        # Open messages inside someone else's dyadic exchange are not for
+        # us — even when sticky/ambient gates below would fire. This is the
+        # structural layer the explicit mention/reply checks above can't
+        # cover: "how are you?" right after "hey! mr. alien", or "i'm 22
+        # and you" answering a question someone else asked the sender.
+        # High-confidence foreign messages are never ours. Explicit bot
+        # invocation and room-broadcast frames escape binding upstream.
+        thread_verdict = self._thread_verdict(message, ch_id, mentions_bot)
+        if thread_verdict.tier == "high":
+            return False, thread_verdict.reason()
+
+        # ── 2c. Wrap-quiet window — we just closed out a long conversation
         # with this user, so their ambient lines stay unanswered for ~15min.
         # Direct pings, replies to our messages, and real questions still
         # land — we're winding down, not ghosting.
@@ -2580,7 +2745,7 @@ class AIPersonaClient(discord.Client):
                 _wq_hits.pop(_uid, None)
                 logger.debug(f"[wrap] {message.author.name} kept talking — quiet window broken early")
 
-        # ── 2c. Sleep schedule — real people aren't chatting at 4am ────────
+        # ── 2d. Sleep schedule — real people aren't chatting at 4am ────────
         # Asleep: ambient chat is ignored entirely. A direct ping only
         # occasionally earns a bleary half-awake reply — mostly it's deferred
         # and answered in the morning (the "asleep-defer" reason queues it).
@@ -2678,6 +2843,13 @@ class AIPersonaClient(discord.Client):
                         r"ban|timeout|move|mute|unmute|join|invite|remind)\b",
                         txt_low):
                     return False, "sticky-name-match (addressing another user)"
+
+            # Foreign dyad: even inside our sticky window, once the sender
+            # is rolling in a rapid exchange with another person their open
+            # lines are part of THAT conversation. A sticky timestamp is
+            # not a license to narrate someone else's back-and-forth.
+            if thread_verdict.tier == "medium":
+                return False, f"sticky-{thread_verdict.reason()}"
 
             # Check permissions
             if hasattr(message.channel, 'guild') and message.channel.guild:
@@ -2842,6 +3014,10 @@ class AIPersonaClient(discord.Client):
                     return False, "conversation-daily-cap"
                 # Check if message is addressed to someone else (don't hijack)
                 if not mentions_others:
+                    # A tracked past interaction doesn't override a live
+                    # foreign dyad — they may have moved on to someone else.
+                    if thread_verdict.tier == "medium":
+                        return False, f"convo-{thread_verdict.reason()}"
                     # Same exemption as the sticky branch — a bare "lol" from
                     # a tracked user doesn't earn a typed reply no matter how
                     # recent the interaction. Replies to us still land.
@@ -2900,6 +3076,10 @@ class AIPersonaClient(discord.Client):
                     _first = _gtail.split()[0] if _gtail.split() else ""
                     if _first in _names or _gtail in _names:
                         return False, "greeting-for-other-user"
+                # A bare greeting flowing inside a rapid foreign exchange
+                # is part of THEIR flow, not an opener for us.
+                if thread_verdict.tier == "medium":
+                    return False, f"greeting-{thread_verdict.reason()}"
                 # occasional_silence_chance — humans don't return every
                 # single greeting, especially in a busy room.
                 if random.random() < _behavior("occasional_silence_chance", 0.15):
@@ -3007,6 +3187,13 @@ class AIPersonaClient(discord.Client):
                 recently_joined=bool(join_ts and (now - join_ts) < 1800),
                 mentions_other_name=msg_has_other_name,
             ))
+
+            # Foreign-dyad damping: medium-confidence foreign messages are
+            # occasionally still joined — humans do sometimes step into a
+            # dyad — but rarely, and never as a reflex. High-confidence
+            # foreign messages already returned upstream.
+            if thread_verdict.foreign:
+                chance *= 0.15
 
             if random.random() < chance:
                 self.engagement.boost(ch_id, 0.5, "decided-to-reply")

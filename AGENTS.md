@@ -41,3 +41,26 @@
   30s on a wedged network — never call them on the event loop.
 - `data/` in the repo IS the live install's state. Tests must stay
   sandboxed; a leak shows up as phantom scheduled tasks firing in prod.
+
+## Addressee resolution (src/ai/addressee.py)
+
+Open messages are NOT automatically for the bot. The structural tracker
+(pair-completion, vocative-binding, dyad-alternation) decides who a
+message is really for before `_should_respond` rolls any dice:
+
+- The tracker is a process-wide singleton — tests must reset it
+  (SimWorld.build does) or dyads leak across tests.
+- It must see EVERY message including the bot's own, or the structure is
+  wrong. Bot turns are excluded from dyad detection so a bot interjection
+  can't dissolve the dyad and license the next one.
+- resolve() needs `exclude_mid` = the message being judged: messages are
+  logged before the funnel runs, and a message must never count as its
+  own prior context (every pair would look instantly closed).
+- self.user.id must always be in bot_ids even before the persona registry
+  publishes — otherwise mentions of the bot read as foreign vocatives.
+- High-confidence foreign messages never reach the funnel's random rolls.
+  Medium ones are damped ×0.15 — humans occasionally join dyads, they just
+  don't answer questions meant for someone else.
+- Questions inside foreign threads are also excluded from the
+  unanswered-questions tracker — otherwise they resurface through the
+  back door on the next mention.
