@@ -224,11 +224,26 @@ class EngagementLog:
     def can_send_engagement(self, ch_id: str, last_human_ts: float = 0.0,
                             min_gap_s: float = None, history_msgs=None,
                             bot_user=None) -> bool:
-        """Unified gate every engagement sender must pass: paused? wall full?
-        sent too recently? Failing any of these → don't send."""
-        if self.is_paused(ch_id, last_human_ts):
-            return False
+        """Unified gate every engagement sender must pass: wall full?
+        sent too recently (escalating)? Failing any of these → don't send.
+
+        Backoff, not silence: the old hard pause trained itself into a
+        death spiral on quiet servers — revives went unanswered because
+        nobody was home, fails accumulated, the channel paused for hours,
+        and the first sweep after expiry re-paused on the same stale
+        evidence. An engagement bot that goes permanently silent on a
+        quiet server can never do its job. Instead each consecutive
+        unanswered cycle doubles the minimum gap between engagement sends
+        (8min → ~4h cap); a single human message resets the ladder via
+        mark_interaction. The wall cap + stale sweep still prevent any
+        visible pileup, and ping escalation stays suppressed through
+        consecutive_fails — only the plain-text frequency adapts."""
+        # still honor the pause tick-down so _fails reset timing stays
+        # consistent, but never hard-block a send on it
+        self.is_paused(ch_id, last_human_ts)
         gap = self.min_send_gap_s if min_gap_s is None else min_gap_s
+        fails = self._fails.get(str(ch_id), 0)
+        gap = gap * (2 ** min(fails, 5))
         now = time.time()
         if now - self._last_send.get(ch_id, 0) < gap:
             return False

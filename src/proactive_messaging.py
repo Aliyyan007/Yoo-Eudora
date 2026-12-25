@@ -98,6 +98,15 @@ class ProactiveMessenger:
         # online — a person doesn't message the second they connect, and on
         # rotation the new account inherits genuinely-quiet channels.
         self._warmup_until = time.time() + random.uniform(360, 840)
+        # Arrival beat: once per activation, the first thing after warmup —
+        # a real person coming online scrolls up and joins whatever
+        # conversation is still warm. Without this the post-rotation persona
+        # sits silent until someone else speaks first (empty caches, dead
+        # timers), which is exactly the "came online, never engaged" gap.
+        # Retries for a while when the only blocker is a too-fresh lull,
+        # then yields to the normal systems.
+        self._arrival_done = False
+        self._arrival_deadline = self._warmup_until + 1800
 
     async def start_monitoring(self):
         """Start the proactive monitoring loop."""
@@ -256,6 +265,22 @@ class ProactiveMessenger:
         if sleep_schedule.is_asleep(_persona_id(self.client)):
             return
 
+        # 0. Arrival beat — the first thing a person does after connecting:
+        # scroll up and join a warm conversation. Runs once per activation;
+        # retried across cycles while inside the deadline because a
+        # too-fresh conversation ages into eligibility within minutes.
+        if not self._arrival_done:
+            if now > self._arrival_deadline:
+                self._arrival_done = True
+            else:
+                try:
+                    if await self._arrival_engagement():
+                        self._arrival_done = True
+                        self.last_proactive = now  # a send is a send — space revives after it
+                        return
+                except Exception as e:
+                    logger.debug(f"[engage] arrival beat error: {e}")
+
         # 1. Dead chat revival — collect every channel silent past the
         # threshold but still inside the give-up window, then revive the
         # FRESHEST one first: the more recently humans were active, the more
@@ -298,6 +323,88 @@ class ProactiveMessenger:
                         await self._send_random_chat(channel_id)
                         self.last_auto_chat = now
                     return  # One auto-chat per cycle
+
+    # ── arrival beat ─────────────────────────────────────────────────────
+    # A conversation whose last human line is younger than this is still
+    # live — the reactive reply system owns those; barging in proactively
+    # mid-burst is the interjection mistake. Older than the max age the
+    # conversation is cold storage — the dead-revive path owns it instead.
+    _ARRIVE_MIN_LULL_S = 240          # 4min of quiet = the lull people join in
+    _ARRIVE_MAX_AGE_S = 3.5 * 3600    # beyond ~3.5h it's a revive, not a join-in
+
+    async def _arrival_engagement(self) -> bool:
+        """Once per activation: the 'just came online and scrolled up' beat.
+
+        After rotation every proactive mechanism is blind — empty caches,
+        fresh warmup, dead-chat detection armed only 20min after the last
+        message, and the previous persona's own revive resetting the clock.
+        Meanwhile a real person who just connected does the opposite of
+        lurking for hours: they check their channels and join whatever
+        conversation is still warm. This scans the configured channels'
+        real history once, picks the freshest joinable conversation (human
+        activity in a lull — not mid-burst, not long-dead) and contributes
+        a contextually-grounded line to it. Plain text only — you don't
+        ping anyone when you scroll up and join in.
+        """
+        now = time.time()
+        try:
+            from .persona import runtime as _prt
+            own_ids = set(_prt.own_user_ids())
+        except Exception:
+            own_ids = set()
+        try:
+            own_ids.add(self.client.user.id)
+        except Exception:
+            pass
+
+        best = None  # (last_human_ts, channel, ch_id, lines)
+        candidates = list(self.channel_ids)
+        random.shuffle(candidates)
+        for channel_id in candidates:
+            channel = self.client.get_channel(channel_id)
+            if channel is None:
+                continue
+            if hasattr(channel, "guild") and channel.guild:
+                if not can_speak_in(channel, channel.guild.me):
+                    continue
+            try:
+                hist = [m async for m in channel.history(limit=15)]
+            except Exception:
+                continue
+            humans = [
+                m for m in hist
+                if m.content
+                and not getattr(m.author, "bot", False)
+                and m.author.id not in own_ids
+            ]
+            if not humans:
+                continue
+            last_ts = humans[0].created_at.timestamp()  # history() is newest-first
+            age = now - last_ts
+            if age < self._ARRIVE_MIN_LULL_S or age > self._ARRIVE_MAX_AGE_S:
+                continue
+            if best is None or last_ts > best[0]:
+                lines = [m.content for m in reversed(humans)][-6:]
+                best = (last_ts, channel, str(channel_id), lines)
+
+        if best is None:
+            return False
+
+        last_ts, channel, ch_id, lines = best
+        loop = asyncio.get_running_loop()
+        pid = _persona_id(self.client)
+        topic = await loop.run_in_executor(
+            None, lambda: mem.get_channel_topic_fresh(ch_id))
+        message = await loop.run_in_executor(
+            None, lambda: ai_reply.generate_proactive_message(
+                topic, channel_id=ch_id, recent_lines=lines,
+                persona_id=pid)
+        )
+        message = _fallback_or(message, pid, "chat", ch_id)
+
+        sent = await self._send_engagement(
+            channel, "arrival", message, last_human_ts=last_ts)
+        return sent is not None
 
     async def _revive_dead_chat(self, channel_id: int) -> bool:
         """Send a message to revive a dead channel (with ping role).
