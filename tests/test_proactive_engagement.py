@@ -298,3 +298,156 @@ def test_pause_expiry_still_resets_fails():
 
     assert not log.is_paused(ch)
     assert log._fails[ch] == 0, "pause expiry should still clear the fail count"
+
+
+# ── arrival awake-time budget ────────────────────────────────────────────
+# Live-observed scenario (Dec 26): Rowan rotated in at 08:32 UTC ASLEEP
+# (insomnia night, Saturday-late wake 10:48). The old wall-clock deadline
+# (warmup + 30min) expired while he was unconscious — when he woke, the
+# first awake cycle found the deadline passed and the arrival beat was
+# permanently skipped for the whole activation. The budget must count
+# awake time only.
+
+async def test_arrival_budget_survives_sleep_gap(rig):
+    """A multi-hour sleep gap between cycles drains at most one capped
+    tick — the persona who rotated in asleep still gets their scroll-up
+    beat when they wake."""
+    r = rig()
+    m = r["messenger"]
+    m._warmup_until = 0
+
+    await m._monitor_loop()  # first awake tick — establishes last_tick
+    assert not m._arrival_done
+
+    # six hours pass (asleep — the loop early-returns and never ticks)
+    m._arrival_last_tick -= 6 * 3600
+    await m._monitor_loop()
+
+    assert not m._arrival_done, "sleep gap killed the arrival beat"
+    assert m._arrival_budget_s > 1800 - 700, \
+        f"sleep gap drained more than one capped tick: {m._arrival_budget_s}"
+
+
+async def test_arrival_budget_expires_on_awake_time(rig):
+    """The budget still bounds the retry window — once enough AWAKE time
+    passes with nothing joinable, the beat yields to the normal systems."""
+    r = rig()
+    m = r["messenger"]
+    m._warmup_until = 0
+
+    await m._monitor_loop()  # establishes last_tick
+    m._arrival_budget_s = 500.0
+    m._arrival_last_tick -= 400  # 400s awake → 100 left
+    await m._monitor_loop()
+    assert not m._arrival_done, "budget expired early"
+
+    m._arrival_last_tick -= 200  # 200s more awake → overdrawn
+    await m._monitor_loop()
+    assert m._arrival_done, "awake-time budget never expires — retries forever"
+
+
+async def test_arrival_fires_after_waking_from_rotation_sleep(rig, monkeypatch):
+    """The exact production failure: rotate in asleep, sleep through what
+    would have been the wall-clock deadline, wake up — the arrival beat
+    must still join the warm conversation."""
+    r = rig()
+    m = r["messenger"]
+    m._warmup_until = 0
+    ch = r["channel"]
+    alice = fd.FakeUser(name="alice")
+    _seed_history(ch, [(alice, "anyone up for some games later", 25 * 60)])
+
+    asleep = {"flag": True}
+    monkeypatch.setattr(sleep_schedule, "is_asleep", lambda *a, **k: asleep["flag"])
+
+    # asleep cycles — early return, no ticking, no arrival
+    for _ in range(3):
+        await m._monitor_loop()
+    assert not ch.sent_log, "sent while asleep"
+
+    # persona wakes hours later — first awake cycle must still attempt the beat
+    asleep["flag"] = False
+    m._arrival_last_tick = None  # never ticked while asleep
+    await m._monitor_loop()
+
+    assert ch.sent_log, "arrival beat never fired after waking — production regression"
+
+
+# ── dead-server spontaneous fallback ─────────────────────────────────────
+# Live-observed scenario (Dec 26): after the last human message at 06:06
+# UTC the server went quiet; by ~10:06 EVERY proactive mechanism was
+# permanently disqualified (revive give-up 4h, arrival max-age 3.5h,
+# auto-chat 30min, proactive scan 2h) — 14 hours of silence followed.
+# The spontaneous fallback is what breaks that lock-in.
+
+def _wire_guild_scan(monkeypatch, state, scan_result):
+    """Point the guild scan at a controlled result and give the test
+    client a guild list."""
+    async def _scan(*a, **k):
+        return scan_result
+    monkeypatch.setattr(pm_mod, "find_most_active_channel", _scan)
+    state["client"].guilds = [state["channel"].guild]
+
+
+async def test_fallback_picks_home_channel_when_server_dead(rig, monkeypatch):
+    """Nothing active anywhere in 2h — the persona drops a spontaneous
+    opener in the home channel instead of going mute."""
+    r = rig()
+    _wire_guild_scan(monkeypatch, r, None)
+
+    pick = await r["messenger"]._pick_proactive_target()
+
+    assert pick is r["channel"], "dead server produced no spontaneous target"
+
+
+async def test_active_channel_preferred_over_home_fallback(rig, monkeypatch):
+    """When something IS active, the fallback never fires — joining a live
+    conversation beats a cold opener every time."""
+    r = rig()
+    other = fd.FakeTextChannel(name="lively", guild=r["channel"].guild)
+    _wire_guild_scan(monkeypatch, r, other)
+    r["messenger"].last_activity[str(other.id)] = time.time() - 300
+
+    pick = await r["messenger"]._pick_proactive_target()
+
+    assert pick is other, "active channel ignored in favor of the dead-server fallback"
+
+
+async def test_fallback_drip_cannot_become_monologue(rig):
+    """End-to-end frequency limit: with a full wall of unanswered openers
+    the shared gate rejects the spontaneous send — the drip converges
+    instead of flooding a dead channel."""
+    r = rig()
+    m = r["messenger"]
+    ch = r["channel"]
+    now = time.time()
+    # four unanswered engagement messages already sitting in the channel
+    for i in range(4):
+        msg = fd.FakeMessage(f"opener {i}", r["bot_user"], ch,
+                             created_at=now - (i + 1) * 600)
+        ch.messages.append(msg)
+        r["log"].record(str(ch.id), msg, kind="proactive")
+    r["log"].max_unanswered = 4
+
+    sent = await m._send_engagement(ch, "proactive", "yo anyone around",
+                                    last_human_ts=0.0)
+
+    assert sent is None, "wall cap failed — spontaneous drip became a monologue"
+    assert not ch.sent_log, "message went out despite a full unanswered wall"
+
+
+async def test_fallback_send_fires_on_dead_server(rig, monkeypatch):
+    """The positive path: dead server, empty wall — a spontaneous opener
+    actually goes out through the shared pipeline."""
+    r = rig()
+    m = r["messenger"]
+    ch = r["channel"]
+    _wire_guild_scan(monkeypatch, r, None)
+
+    pick = await m._pick_proactive_target()
+    assert pick is ch
+    sent = await m._send_engagement(pick, "proactive", "this song has been stuck in my head all day",
+                                    last_human_ts=0.0)
+
+    assert sent is not None, "spontaneous opener gated on an empty dead channel"
+    assert ch.sent_log, "no spontaneous message reached the channel"

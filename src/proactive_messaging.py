@@ -104,9 +104,14 @@ class ProactiveMessenger:
         # sits silent until someone else speaks first (empty caches, dead
         # timers), which is exactly the "came online, never engaged" gap.
         # Retries for a while when the only blocker is a too-fresh lull,
-        # then yields to the normal systems.
+        # then yields to the normal systems. The budget counts AWAKE time —
+        # a persona who rotates in asleep (common: rotations don't respect
+        # bedtime) and wakes hours later must still get their scroll-up
+        # beat; a wall-clock deadline expires while they're unconscious,
+        # which is exactly what killed it the first morning in production.
         self._arrival_done = False
-        self._arrival_deadline = self._warmup_until + 1800
+        self._arrival_budget_s = 1800.0
+        self._arrival_last_tick: float | None = None
 
     async def start_monitoring(self):
         """Start the proactive monitoring loop."""
@@ -267,10 +272,18 @@ class ProactiveMessenger:
 
         # 0. Arrival beat — the first thing a person does after connecting:
         # scroll up and join a warm conversation. Runs once per activation;
-        # retried across cycles while inside the deadline because a
-        # too-fresh conversation ages into eligibility within minutes.
+        # retried across cycles while the awake-time budget lasts because a
+        # too-fresh conversation ages into eligibility within minutes. This
+        # code only runs on awake cycles (the sleep gate returns above), so
+        # the per-cycle drain is capped — a sleep gap must not consume the
+        # window the persona never got to use.
         if not self._arrival_done:
-            if now > self._arrival_deadline:
+            if self._arrival_last_tick is None:
+                self._arrival_last_tick = now
+            delta = now - self._arrival_last_tick
+            self._arrival_last_tick = now
+            self._arrival_budget_s -= min(max(delta, 0.0), 600.0)
+            if self._arrival_budget_s <= 0:
                 self._arrival_done = True
             else:
                 try:
@@ -569,6 +582,55 @@ class ProactiveMessenger:
             channel, "post_bump", msg,
             last_human_ts=self.last_activity.get(ch_id, 0))
 
+    async def _pick_proactive_target(self):
+        """Channel for the next spontaneous opener.
+
+        Prefers the most recently active channel across all guilds — joining
+        a live conversation is the most natural thing there is. When nothing
+        anywhere has been active within the scan window, falls back to a
+        random configured home channel: every other proactive mechanism keys
+        on recent human activity (revive: silence < 4h, arrival: humans
+        within 3.5h, auto-chat: within 30min), so once a server is quiet for
+        a few hours the bot could never make the first move again until a
+        human spoke — the exact inversion of what an engagement bot is for,
+        and exactly what produced a 14-hour silent stretch in production.
+        A real person doesn't go mute because the server is quiet; they
+        occasionally drop a thought in their usual haunt. The shared
+        engagement gate is the frequency limiter — ignored openers feed the
+        backoff ladder and unanswered-wall cap, so this converges to a
+        sparse drip on a dead server instead of a monologue.
+        """
+        best_ch = None
+        best_ts = 0.0
+
+        for guild in self.client.guilds:
+            ch = await find_most_active_channel(guild, self.last_activity, max_age_hours=2)
+            if ch:
+                ch_id = str(ch.id)
+                ts = self.last_activity.get(ch_id, 0)
+                if ts > best_ts:
+                    best_ts = ts
+                    best_ch = ch
+
+        if best_ch is not None:
+            return best_ch
+
+        home = []
+        for channel_id in self.channel_ids:
+            ch = self.client.get_channel(channel_id)
+            if ch is None:
+                continue
+            if hasattr(ch, 'guild') and ch.guild \
+                    and not can_speak_in(ch, ch.guild.me):
+                continue
+            home.append(ch)
+        if not home:
+            logger.debug("Proactive: no active channels and no home channel, skipping")
+            return None
+        pick = random.choice(home)
+        logger.debug(f"Proactive: server quiet — spontaneous opener in #{pick.name}")
+        return pick
+
     async def proactive_loop(self):
         """
         Background loop: occasionally send a conversation-starting message
@@ -601,22 +663,8 @@ class ProactiveMessenger:
                 pass
 
             try:
-                # Find the most active channel across all guilds
-                best_ch = None
-                best_ts = 0.0
-                now = time.time()
-
-                for guild in self.client.guilds:
-                    ch = await find_most_active_channel(guild, self.last_activity, max_age_hours=2)
-                    if ch:
-                        ch_id = str(ch.id)
-                        ts = self.last_activity.get(ch_id, 0)
-                        if ts > best_ts:
-                            best_ts = ts
-                            best_ch = ch
-
-                if not best_ch:
-                    logger.debug("Proactive: no active channels found, skipping")
+                best_ch = await self._pick_proactive_target()
+                if best_ch is None:
                     continue
 
                 ch_id = str(best_ch.id)
