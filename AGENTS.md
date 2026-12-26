@@ -41,6 +41,16 @@
   30s on a wedged network — never call them on the event loop.
 - `data/` in the repo IS the live install's state. Tests must stay
   sandboxed; a leak shows up as phantom scheduled tasks firing in prod.
+- Rotations don't respect bedtime — a persona routinely rotates in asleep.
+  Any retry window/deadline in proactive systems must count AWAKE time,
+  never wall-clock, or it expires while the persona is unconscious
+  (this killed the arrival beat the first morning in production).
+- Every proactive mechanism except the spontaneous fallback keys on
+  recent human activity (revive: silence < 4h, arrival: humans within
+  3.5h, auto-chat: 30min, scan: 2h). Without the fallback a server quiet
+  for 4h locks the bot out completely — 14h of silence in production.
+  Do not add activity requirements to the proactive loop's home-channel
+  fallback; the shared engagement gate is the only frequency limiter.
 
 ## Addressee resolution (src/ai/addressee.py)
 
