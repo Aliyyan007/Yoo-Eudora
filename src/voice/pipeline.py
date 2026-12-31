@@ -2201,7 +2201,11 @@ class VoicePipeline:
                 complete_text = full_text[0].strip() if stream_complete[0] else ""
                 audio_started = produced[0] and packet_count[0] > 0
                 if not complete_text:
-                    return False, ""
+                    # A stalled LLM stream has no complete reply to recover.
+                    # If part of it already reached audio, count the turn as
+                    # spoken — otherwise the fallback asks a second answer and
+                    # listeners hear a fragment followed by a different reply.
+                    return audio_started, ""
                 if not audio_started:
                     return False, complete_text
                 if tts_broken[0] and complete_text.startswith(pushed_text[0].strip()):

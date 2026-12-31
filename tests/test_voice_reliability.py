@@ -339,6 +339,87 @@ async def test_stream_partial_tts_failure_recovers_only_unheard_tail(monkeypatch
     assert reply_text == "Second sentence."
 
 
+@pytest.mark.asyncio
+async def test_stream_stall_after_audio_does_not_trigger_second_answer(monkeypatch):
+    import src.voice.pipeline as pipeline_mod
+
+    monkeypatch.setattr(pipeline_mod, "_HAS_GROQ_WHISPER", False)
+    monkeypatch.setattr(pipeline_mod, "_HAS_WHISPER", False)
+
+    class WorkingTTS:
+        last_error = None
+
+        async def open(self):
+            pass
+
+        async def push_text(self, _text):
+            pass
+
+        async def flush(self):
+            pass
+
+        async def end_turn(self):
+            pass
+
+        async def packets(self):
+            yield b"ogg-chunk"
+
+        async def close(self):
+            pass
+
+    class FakeDemux:
+        def feed(self, _chunk):
+            pass
+
+        def packets(self):
+            return [b"opus-frame"]
+
+        def flush(self):
+            return []
+
+    class FakeVoiceClient:
+        def is_connected(self):
+            return True
+
+        def is_playing(self):
+            return False
+
+        def stop(self):
+            pass
+
+        def play(self, _source, after=None):
+            if after:
+                after(None)
+
+    async def stalled_stream():
+        yield "First sentence. "
+        await asyncio.sleep(10)
+
+    real_wait_for = asyncio.wait_for
+
+    async def fast_wait_for(awaitable, timeout):
+        if timeout == 20.0:
+            timeout = 0.05
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(pipeline_mod.asyncio, "wait_for", fast_wait_for)
+    monkeypatch.setattr(pipeline_mod, "OggDemuxer", FakeDemux)
+    pipeline = pipeline_mod.VoicePipeline(
+        TTSConfig(api_key="key", voice_id="voice"),
+        lambda *_: None,
+        bot_id=999,
+    )
+    pipeline._voice_client = FakeVoiceClient()
+    pipeline._loop = asyncio.get_running_loop()
+    monkeypatch.setattr(pipeline, "start_comfort_noise", lambda: None)
+    tts = WorkingTTS()
+
+    spoken, reply_text = await pipeline._speak_stream(stalled_stream(), tts, tts.open())
+
+    assert spoken is True
+    assert reply_text == ""
+
+
 class _Perms:
     send_messages = True
     view_channel = True
