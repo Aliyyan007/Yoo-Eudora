@@ -419,6 +419,17 @@ async def test_stream_stall_after_audio_does_not_trigger_second_answer(monkeypat
     assert spoken is True
     assert reply_text == ""
 
+    class SilentTTS(WorkingTTS):
+        async def packets(self):
+            if False:
+                yield b"unreachable"
+
+    silent = SilentTTS()
+    spoken, reply_text = await pipeline._speak_stream(stalled_stream(), silent, silent.open())
+
+    assert spoken is False
+    assert reply_text == "First sentence."
+
 
 class _Perms:
     send_messages = True
