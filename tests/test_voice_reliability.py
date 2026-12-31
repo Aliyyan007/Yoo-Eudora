@@ -259,6 +259,86 @@ async def test_stream_tts_failure_preserves_generated_reply_for_fallback(monkeyp
     assert "Hello there" in reply_text
 
 
+@pytest.mark.asyncio
+async def test_stream_partial_tts_failure_recovers_only_unheard_tail(monkeypatch):
+    import src.voice.pipeline as pipeline_mod
+
+    monkeypatch.setattr(pipeline_mod, "_HAS_GROQ_WHISPER", False)
+    monkeypatch.setattr(pipeline_mod, "_HAS_WHISPER", False)
+
+    class PartiallyFailingTTS:
+        def __init__(self):
+            self.last_error = None
+            self.pushes = 0
+
+        async def open(self):
+            pass
+
+        async def push_text(self, _text):
+            self.pushes += 1
+            if self.pushes == 2:
+                raise RuntimeError("websocket closed")
+
+        async def flush(self):
+            pass
+
+        async def end_turn(self):
+            pass
+
+        async def packets(self):
+            yield b"ogg-chunk"
+
+        async def close(self):
+            pass
+
+    class FakeDemux:
+        def __init__(self):
+            self._pending = []
+
+        def feed(self, _chunk):
+            self._pending.append(b"opus-frame")
+
+        def packets(self):
+            out, self._pending = self._pending, []
+            return out
+
+        def flush(self):
+            return []
+
+    class FakeVoiceClient:
+        def is_connected(self):
+            return True
+
+        def is_playing(self):
+            return False
+
+        def stop(self):
+            pass
+
+        def play(self, _source, after=None):
+            if after:
+                after(None)
+
+    async def reply_stream():
+        yield "First sentence. Second sentence. "
+
+    monkeypatch.setattr(pipeline_mod, "OggDemuxer", FakeDemux)
+    pipeline = pipeline_mod.VoicePipeline(
+        TTSConfig(api_key="key", voice_id="voice"),
+        lambda *_: None,
+        bot_id=999,
+    )
+    pipeline._voice_client = FakeVoiceClient()
+    pipeline._loop = asyncio.get_running_loop()
+    monkeypatch.setattr(pipeline, "start_comfort_noise", lambda: None)
+    tts = PartiallyFailingTTS()
+
+    spoken, reply_text = await pipeline._speak_stream(reply_stream(), tts, tts.open())
+
+    assert spoken is False
+    assert reply_text == "Second sentence."
+
+
 class _Perms:
     send_messages = True
     view_channel = True

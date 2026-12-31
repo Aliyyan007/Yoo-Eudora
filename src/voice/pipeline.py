@@ -2087,6 +2087,7 @@ class VoicePipeline:
 
                 tts_broken = [False]
                 stream_complete = [False]
+                pushed_text = [""]
 
                 async def _push(text: str):
                     text = clean_for_speech(text).strip()
@@ -2102,6 +2103,7 @@ class VoicePipeline:
                         await tts.push_text(_add_breath_effects(text))
                         await tts.flush()
                         produced[0] = True
+                        pushed_text[0] += text + " "
                     except Exception as e:
                         tts_broken[0] = True
                         logger.warning(f"[voice] Stream TTS push failed — collecting text only: {e!r}")
@@ -2196,8 +2198,20 @@ class VoicePipeline:
                 # session after open() and yield zero audio frames. Treat that
                 # as unspoken so the caller falls back to the full-reply path
                 # with a fresh TTS stream instead of going silent.
-                reusable_text = full_text[0].strip() if stream_complete[0] else ""
-                return produced[0] and packet_count[0] > 0, reusable_text
+                complete_text = full_text[0].strip() if stream_complete[0] else ""
+                audio_started = produced[0] and packet_count[0] > 0
+                if not complete_text:
+                    return False, ""
+                if not audio_started:
+                    return False, complete_text
+                if tts_broken[0] and complete_text.startswith(pushed_text[0].strip()):
+                    remainder = complete_text[len(pushed_text[0].strip()):].strip()
+                    if remainder:
+                        # Earlier sentences may already be audible. Recover only
+                        # the unsent tail rather than either truncating the reply
+                        # or repeating audio the listener already heard.
+                        return False, remainder
+                return True, complete_text
             finally:
                 self._speak_active = False
 
