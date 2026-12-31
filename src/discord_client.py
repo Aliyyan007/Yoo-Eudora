@@ -1511,18 +1511,22 @@ class AIPersonaClient(discord.Client):
             loop.run_in_executor(None, _pump)
 
             pieces = []
-            while True:
-                piece = await q.get()
-                if piece is None:
-                    break
-                pieces.append(piece)
-                yield piece
-
-            # Record the cleaned full reply in conversation history
-            full = clean_for_speech("".join(pieces))
-            if full.strip():
-                history.append((self.persona.name.capitalize(), full))
-                logger.info(f"[voice] Streamed reply to {username}: {full[:80]}")
+            try:
+                while True:
+                    piece = await q.get()
+                    if piece is None:
+                        break
+                    pieces.append(piece)
+                    yield piece
+            finally:
+                # A stalled/cancelled stream still reaches listeners when its
+                # partial audio played. Record whatever was generated so later
+                # prompts do not omit a reply they heard; when generation
+                # completes normally this is the full reply.
+                full = clean_for_speech("".join(pieces))
+                if full.strip():
+                    history.append((self.persona.name.capitalize(), full))
+                    logger.info(f"[voice] Streamed reply to {username}: {full[:80]}")
         except Exception as e:
             logger.error(f"Voice stream handler error: {e}")
 

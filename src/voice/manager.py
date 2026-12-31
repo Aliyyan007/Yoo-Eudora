@@ -456,8 +456,13 @@ class VoiceManager:
         silence_s: float,
     ):
         """Text VC members when no one is talking but people are present."""
+        # Get VC members (non-bot) before doing any channel-selection work.
+        members = [m for m in vc_channel.members if not m.bot and m.id != self._bot_id]
+        if not members:
+            return
+
         # Find a text channel to send the nudge
-        text_channel = self._find_vc_text_channel(guild, vc_channel)
+        text_channel = await self._find_vc_text_channel(client, guild, vc_channel)
         if text_channel is None:
             logger.debug(f"No text channel found for VC '{vc_channel.name}'")
             return
@@ -466,13 +471,21 @@ class VoiceManager:
         if not text_channel.permissions_for(guild.me).send_messages:
             return
 
-        # Get VC members (non-bot)
-        members = [m for m in vc_channel.members if not m.bot and m.id != self._bot_id]
-        if not members:
+        # Mention only someone who can actually read the selected channel —
+        # a role-restricted but otherwise active room is not a valid nudge
+        # target for members locked out of it.
+        visible_members = []
+        for member in members:
+            try:
+                if text_channel.permissions_for(member).view_channel:
+                    visible_members.append(member)
+            except Exception:
+                pass
+        if not visible_members:
             return
 
         # Pick a random member to nudge
-        target = random.choice(members)
+        target = random.choice(visible_members)
         silence_min = int(silence_s / 60)
 
         nudges = [
@@ -494,42 +507,152 @@ class VoiceManager:
         except Exception as e:
             logger.debug(f"Failed to nudge VC members: {e}")
 
-    def _find_vc_text_channel(
+    async def _find_vc_text_channel(
         self,
+        client: discord.Client,
         guild: discord.Guild,
         vc_channel: discord.VoiceChannel,
     ) -> Optional[discord.TextChannel]:
-        """Find a text channel associated with a voice channel."""
+        """Pick a suitable living text channel for a VC nudge.
+
+        A name/category match is only a small hint: VC-side text channels are
+        often abandoned, which made presence checks invisible and spammy. The
+        nudge goes where humans are actually reading — preferably a casual,
+        moderately active channel — and is skipped when the guild has no such
+        channel instead of posting into a dead one.
+        """
+        now = time.time()
+        me = guild.me
         vc_name = vc_channel.name.lower().replace(" ", "-")
+        vc_words = {w for w in vc_channel.name.lower().split() if len(w) > 2}
+        last_activity = getattr(client, "last_activity", {}) or {}
 
-        # Strategy 1: Same name + "-chat" or "-text"
+        utility_name_bits = (
+            "announce", "rules", "verify", "ticket", "mod-log", "logs",
+            "command", "bot-", "bump", "counting", "rank", "poll",
+            "giveaway", "suggestion", "starboard", "welcome",
+        )
+        casual_nature_scores = {
+            "general": 1.0,
+            "gaming": 0.95,
+            "memes": 0.9,
+            "music": 0.85,
+            "anime": 0.85,
+            "food": 0.8,
+            "art": 0.75,
+            "tech": 0.65,
+            "study": 0.55,
+            "venting": 0.15,
+            "utility": 0.0,
+        }
+
+        def activity_ts(tc) -> float:
+            # Only runtime human activity counts. A channel snowflake cannot
+            # distinguish a human reply from the bot's own latest post, and
+            # using it let bot messages keep dead channels artificially alive.
+            return float(last_activity.get(str(tc.id), 0) or 0)
+
+        def activity_score(ts: float) -> float:
+            if not ts:
+                return 0.0
+            age = now - ts
+            if age > 12 * 3600:
+                return 0.0
+            if age <= 15 * 60:
+                return 0.82   # very active — visible, but don't interrupt as hard
+            if age <= 2 * 3600:
+                return 1.0    # active / moderately active sweet spot
+            if age <= 6 * 3600:
+                return 0.68
+            return 0.38
+
+        def relation_score(tc) -> float:
+            name = tc.name.lower()
+            score = 0.0
+            if name in (vc_name, vc_name + "-chat", vc_name + "-text"):
+                score = max(score, 0.55)
+            if name in ("voice-chat", "vc-chat", "vc-text", "voice-text", "voice"):
+                score = max(score, 0.45)
+            if vc_words and any(w in name for w in vc_words):
+                score = max(score, 0.35)
+            if (vc_channel.category and tc.category
+                    and tc.category.id == vc_channel.category.id):
+                score = max(score, 0.2)
+            return score
+
+        audience = [
+            m for m in getattr(vc_channel, "members", [])
+            if not m.bot and m.id != self._bot_id
+        ]
+
+        def visible_to_a_vc_member(tc) -> bool:
+            for member in audience:
+                try:
+                    if tc.permissions_for(member).view_channel:
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        candidates = []
         for tc in guild.text_channels:
-            tc_name = tc.name.lower()
-            if tc_name == vc_name + "-chat" or tc_name == vc_name + "-text":
-                return tc
-            if tc_name == vc_name:
-                return tc
+            try:
+                if not tc.permissions_for(me).send_messages:
+                    continue
+            except Exception:
+                continue
+            if not visible_to_a_vc_member(tc):
+                continue
+            lower_name = tc.name.lower()
+            if any(bit in lower_name for bit in utility_name_bits):
+                continue
+            a_score = activity_score(activity_ts(tc))
+            if a_score <= 0:
+                continue
+            candidates.append((a_score + relation_score(tc), tc, a_score, relation_score(tc)))
 
-        # Strategy 2: Same category
-        if vc_channel.category:
-            for tc in guild.text_channels:
-                if tc.category and tc.category.id == vc_channel.category.id:
-                    if any(word in tc.name.lower() for word in vc_channel.name.lower().split()):
-                        return tc
+        if not candidates:
+            return None
 
-        # Strategy 3: General voice-chat channels
-        for tc in guild.text_channels:
-            tc_name = tc.name.lower()
-            if tc_name in ("voice-chat", "vc-chat", "vc-text", "voice-text", "voice"):
-                return tc
+        # Only analyze the leading few — channel-nature reads message history,
+        # so scanning the whole guild on every silence tick would be wasteful.
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        from ..ai.channel_nature import analyze_channel_nature, get_cached_nature
 
-        # Strategy 4: First text channel in same category
-        if vc_channel.category:
-            for tc in guild.text_channels:
-                if tc.category and tc.category.id == vc_channel.category.id:
-                    return tc
+        best = None
+        best_score = -1.0
+        scan_budget = 4
+        for _, tc, a_score, rel_score in candidates:
+            ch_id = str(tc.id)
+            nature = get_cached_nature(ch_id)
+            if nature is None:
+                if scan_budget <= 0:
+                    continue
+                scan_budget -= 1
+                try:
+                    # Nature is a hint, not worth stalling the voice monitor
+                    # behind many uncached history scans. Cached utility
+                    # channels do not consume the budget, so they cannot crowd
+                    # out a lower-ranked live casual channel.
+                    nature = await asyncio.wait_for(analyze_channel_nature(tc), timeout=3.0)
+                except Exception:
+                    nature = "general"
+            nature_score = casual_nature_scores.get(nature, 0.6)
+            if nature_score <= 0:
+                continue
+            # Activity dominates, nature chooses the kind of room, and the VC
+            # relationship only breaks ties toward a purpose-built voice chat.
+            score = a_score * 0.58 + nature_score * 0.32 + rel_score * 0.10
+            if score > best_score:
+                best_score = score
+                best = tc
 
-        return None
+        if best is not None:
+            logger.info(
+                f"[voice] Nudge channel selected: #{best.name} "
+                f"(score={best_score:.2f})"
+            )
+        return best
 
     async def _maybe_auto_join(
         self,
