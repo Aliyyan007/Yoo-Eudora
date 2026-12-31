@@ -92,6 +92,36 @@ async def test_fish_error_event_is_recorded():
     assert "unsupported_parameter" in (tts.last_error or "")
 
 
+@pytest.mark.asyncio
+async def test_cancelled_voice_stream_records_partial_reply(monkeypatch):
+    from src.discord_client import AIPersonaClient
+    from src.ai import llm
+
+    client = AIPersonaClient.__new__(AIPersonaClient)
+    client.persona = SimpleNamespace(name="isla")
+    history = []
+
+    async def build_prompt(_user_id, _transcript, _hints=None):
+        return "Ali", history, "system", "user"
+
+    client._build_voice_prompt = build_prompt
+
+    def stalled_sync_stream():
+        yield "First sentence."
+        time.sleep(0.35)
+
+    monkeypatch.setattr(llm, "call_voice_stream", lambda *args, **kwargs: stalled_sync_stream())
+
+    stream = client._stream_voice_transcript(123, "hello")
+    assert await stream.__anext__() == "First sentence."
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(stream.__anext__(), timeout=0.05)
+
+    assert history == [("Isla", "First sentence.")]
+    await asyncio.sleep(0.4)
+
+
 def test_pipeline_never_randomizes_prosody_on_free_fish_models(monkeypatch):
     import src.voice.pipeline as pipeline_mod
 
