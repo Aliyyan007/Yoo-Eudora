@@ -197,8 +197,71 @@ async def test_zero_audio_full_reply_retries_on_fresh_tts_stream(monkeypatch):
     assert instances[1].cfg.volume_db == 0.0
 
 
+@pytest.mark.asyncio
+async def test_stream_tts_failure_preserves_generated_reply_for_fallback(monkeypatch):
+    import src.voice.pipeline as pipeline_mod
+
+    monkeypatch.setattr(pipeline_mod, "_HAS_GROQ_WHISPER", False)
+    monkeypatch.setattr(pipeline_mod, "_HAS_WHISPER", False)
+
+    class SilentTTS:
+        last_error = "stream ended without audio"
+
+        async def open(self):
+            pass
+
+        async def push_text(self, _text):
+            pass
+
+        async def flush(self):
+            pass
+
+        async def end_turn(self):
+            pass
+
+        async def packets(self):
+            if False:
+                yield b"unreachable"
+
+        async def close(self):
+            pass
+
+    class FakeVoiceClient:
+        def is_connected(self):
+            return True
+
+        def is_playing(self):
+            return False
+
+        def stop(self):
+            pass
+
+        def play(self, _source, after=None):
+            if after:
+                after(None)
+
+    async def reply_stream():
+        yield "Hello there. "
+
+    pipeline = pipeline_mod.VoicePipeline(
+        TTSConfig(api_key="key", voice_id="voice"),
+        lambda *_: None,
+        bot_id=999,
+    )
+    pipeline._voice_client = FakeVoiceClient()
+    pipeline._loop = asyncio.get_running_loop()
+    monkeypatch.setattr(pipeline, "start_comfort_noise", lambda: None)
+    tts = SilentTTS()
+
+    spoken, reply_text = await pipeline._speak_stream(reply_stream(), tts, tts.open())
+
+    assert spoken is False
+    assert "Hello there" in reply_text
+
+
 class _Perms:
     send_messages = True
+    view_channel = True
 
 
 class _TextChannel:
@@ -213,9 +276,12 @@ class _TextChannel:
 
 
 class _VoiceChannel:
-    def __init__(self, name="lounge"):
+    def __init__(self, name="lounge", members=None):
         self.name = name
         self.category = None
+        self.members = members if members is not None else [
+            SimpleNamespace(id=42, bot=False, mention="<@42>")
+        ]
 
 
 class _Guild:
@@ -278,6 +344,111 @@ async def test_vc_nudge_skips_utility_nature_and_dead_guild(monkeypatch):
         return "utility" if channel.id == 201 else "general"
 
     monkeypatch.setattr(channel_nature, "analyze_channel_nature", fake_nature)
+
+    chosen = await _manager()._find_vc_text_channel(client, guild, _VoiceChannel())
+
+    assert chosen is None
+
+
+@pytest.mark.asyncio
+async def test_vc_nudge_skips_channels_invisible_to_vc_members():
+    now = time.time()
+
+    class HiddenChannel(_TextChannel):
+        def permissions_for(self, who):
+            if getattr(who, "id", None) == 999:
+                return _Perms()
+            return SimpleNamespace(send_messages=False, view_channel=False)
+
+    hidden = HiddenChannel(301, "hidden-active")
+    visible = _TextChannel(302, "general")
+    guild = _Guild([hidden, visible])
+    client = SimpleNamespace(last_activity={
+        "301": now - 5 * 60,
+        "302": now - 90 * 60,
+    })
+
+    chosen = await _manager()._find_vc_text_channel(client, guild, _VoiceChannel())
+
+    assert chosen is visible
+
+
+@pytest.mark.asyncio
+async def test_vc_nudge_mentions_only_member_who_can_read_channel(monkeypatch):
+    class PartiallyVisible(_TextChannel):
+        def __init__(self):
+            super().__init__(303, "general")
+            self.sent = []
+
+        def permissions_for(self, who):
+            if getattr(who, "id", None) in (999, 43):
+                return _Perms()
+            return SimpleNamespace(send_messages=False, view_channel=False)
+
+        def typing(self):
+            class _Typing:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    return False
+
+            return _Typing()
+
+        async def send(self, message):
+            self.sent.append(message)
+
+    hidden_member = SimpleNamespace(id=42, bot=False, mention="<@42>")
+    visible_member = SimpleNamespace(id=43, bot=False, mention="<@43>")
+    vc = _VoiceChannel(members=[hidden_member, visible_member])
+    channel = PartiallyVisible()
+    guild = _Guild([channel])
+    manager = _manager()
+
+    async def fake_find(_client, _guild, _vc):
+        return channel
+
+    monkeypatch.setattr(manager, "_find_vc_text_channel", fake_find)
+    monkeypatch.setattr("src.voice.manager.random.uniform", lambda _a, _b: 0)
+    await manager._nudge_silent_vc_members(SimpleNamespace(), guild, vc, 120)
+
+    assert len(channel.sent) == 1
+    assert "<@43>" in channel.sent[0]
+    assert "<@42>" not in channel.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_vc_nudge_uses_cached_casual_channel_after_cached_utility_channels(monkeypatch):
+    channel_nature.clear_cache()
+    now = time.time()
+    channels = [_TextChannel(400 + i, f"utility-{i}") for i in range(4)]
+    casual = _TextChannel(410, "general")
+    for channel in channels:
+        channel_nature.update_nature_cache(str(channel.id), "utility", 10)
+    channel_nature.update_nature_cache(str(casual.id), "general", 10)
+    guild = _Guild(channels + [casual])
+    client = SimpleNamespace(last_activity={
+        **{str(c.id): now - 20 * 60 for c in channels},
+        str(casual.id): now - 90 * 60,
+    })
+
+    async def fail_if_scanned(_channel):
+        raise AssertionError("cached channels should not be rescanned")
+
+    monkeypatch.setattr(channel_nature, "analyze_channel_nature", fail_if_scanned)
+    chosen = await _manager()._find_vc_text_channel(client, guild, _VoiceChannel())
+
+    assert chosen is casual
+
+
+@pytest.mark.asyncio
+async def test_vc_nudge_ignores_last_message_snowflake_without_human_activity():
+    channel_nature.clear_cache()
+    bot_posted = _TextChannel(501, "general")
+    discord_epoch_ms = 1420070400000
+    bot_posted.last_message_id = int((time.time() * 1000 - discord_epoch_ms)) << 22
+    guild = _Guild([bot_posted])
+    client = SimpleNamespace(last_activity={})
 
     chosen = await _manager()._find_vc_text_channel(client, guild, _VoiceChannel())
 
