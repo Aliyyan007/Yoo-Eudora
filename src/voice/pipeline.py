@@ -1693,9 +1693,10 @@ class VoicePipeline:
             return
 
         # ── Streaming path: LLM deltas → sentences → TTS as they arrive ──
+        stream_reply = ""
         if self._on_transcript_stream is not None:
             try:
-                spoken = await self._speak_stream(
+                spoken, stream_reply = await self._speak_stream(
                     self._on_transcript_stream(user_id, final_text, hints),
                     tts, tts_open,
                 )
@@ -1716,19 +1717,27 @@ class VoicePipeline:
             tts_open = asyncio.ensure_future(tts.open())
 
         # ── Full-response path (fallback, or no stream configured) ────────
-        try:
-            response = await asyncio.wait_for(
-                self._on_transcript(user_id, final_text, hints),
-                timeout=30.0,
-            )
-        except asyncio.TimeoutError:
-            logger.warning(f"[voice] LLM callback timed out for user {user_id}")
-            await _close_prewarm()
-            return
-        except Exception as e:
-            logger.error(f"LLM callback error: {e!r}")
-            await _close_prewarm()
-            return
+        if stream_reply.strip():
+            # The LLM turn already completed; only its TTS transport failed.
+            # Re-speak the same reply on a fresh websocket rather than asking
+            # for a second reply (which duplicated the turn in voice history
+            # and let the unheard first answer contaminate the next prompt).
+            response = stream_reply
+            logger.info("[voice] Reusing completed stream reply for TTS fallback")
+        else:
+            try:
+                response = await asyncio.wait_for(
+                    self._on_transcript(user_id, final_text, hints),
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(f"[voice] LLM callback timed out for user {user_id}")
+                await _close_prewarm()
+                return
+            except Exception as e:
+                logger.error(f"LLM callback error: {e!r}")
+                await _close_prewarm()
+                return
 
         if not response or not response.strip():
             logger.warning(f"[voice] Empty LLM response for transcript: '{final_text[:50]}'")
@@ -2003,18 +2012,19 @@ class VoicePipeline:
                 self.start_comfort_noise()
                 self._last_bot_speech_time = time.time()
 
-    async def _speak_stream(self, text_stream, tts, tts_open) -> bool:
+    async def _speak_stream(self, text_stream, tts, tts_open) -> tuple[bool, str]:
         """Speak a reply while the LLM is still generating it.
 
         Drains an async iterator of text deltas, cuts complete sentences, and
         pushes each to the (pre-warmed) TTS stream immediately — the first
         sentence starts playing while later ones are still generating.
 
-        Returns True if audio was actually produced; False means the stream
-        yielded nothing usable and the caller should take the fallback path.
+        Returns ``(spoken, reply_text)``. ``spoken`` is true only when audio
+        frames were actually produced; ``reply_text`` preserves the completed
+        LLM turn so a TTS-only failure can re-speak it without a second reply.
         """
         if not self._voice_client or not self._loop:
-            return False
+            return False, ""
 
         async with self._speak_lock:
             self._speak_active = True
@@ -2032,7 +2042,7 @@ class VoicePipeline:
                         await tts.close()
                     except Exception:
                         pass
-                    return False
+                    return False, ""
 
                 self._is_speaking = True
                 self._speak_deadline = time.time() + 35.0
@@ -2050,7 +2060,7 @@ class VoicePipeline:
                         opened = True
                     except Exception as e:
                         logger.warning(f"[voice] TTS open failed (stream path): {e}")
-                        return False
+                        return False, ""
 
                 play_queue: _queue.Queue = _queue.Queue()
                 source = OpusAudioSource(play_queue)
@@ -2075,14 +2085,26 @@ class VoicePipeline:
                 from ..ai.reply import clean_for_speech
                 boundary = _re.compile(r'(?<=[.!?;])\s+|\n+')
 
+                tts_broken = [False]
+                stream_complete = [False]
+
                 async def _push(text: str):
                     text = clean_for_speech(text).strip()
                     if not speakable(text):
                         return
-                    await tts.push_text(_add_breath_effects(text))
-                    await tts.flush()
-                    produced[0] = True
+                    # Preserve the generated turn even when TTS dies mid-stream;
+                    # the fallback path can re-speak this exact reply instead of
+                    # asking the model for a second one.
                     full_text[0] += text + " "
+                    if tts_broken[0]:
+                        return
+                    try:
+                        await tts.push_text(_add_breath_effects(text))
+                        await tts.flush()
+                        produced[0] = True
+                    except Exception as e:
+                        tts_broken[0] = True
+                        logger.warning(f"[voice] Stream TTS push failed — collecting text only: {e!r}")
 
                 async def _feed():
                     demux = OggDemuxer()
@@ -2093,6 +2115,7 @@ class VoicePipeline:
                             try:
                                 piece = await asyncio.wait_for(aiter.__anext__(), timeout=20.0)
                             except StopAsyncIteration:
+                                stream_complete[0] = True
                                 break
                             except asyncio.TimeoutError:
                                 logger.warning("[voice] LLM stream stalled 20s — cutting off")
@@ -2173,7 +2196,8 @@ class VoicePipeline:
                 # session after open() and yield zero audio frames. Treat that
                 # as unspoken so the caller falls back to the full-reply path
                 # with a fresh TTS stream instead of going silent.
-                return produced[0] and packet_count[0] > 0
+                reusable_text = full_text[0].strip() if stream_complete[0] else ""
+                return produced[0] and packet_count[0] > 0, reusable_text
             finally:
                 self._speak_active = False
 
