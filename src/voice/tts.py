@@ -16,6 +16,16 @@ import websockets
 from loguru import logger
 
 
+# Fish Audio's free models reject any non-default prosody with close code
+# 1008 (unsupported_parameter). Paid s3-pro is required for speed/volume
+# variation.
+_FREE_PROSODY_MODELS = {"s2.1-pro-free", "s3-pro-free"}
+
+
+def supports_custom_prosody(model: str) -> bool:
+    return (model or "").strip().lower() not in _FREE_PROSODY_MODELS
+
+
 @dataclass
 class TTSConfig:
     api_key: str
@@ -79,13 +89,24 @@ class FishAudioTTS:
             "top_p": self._cfg.top_p,
             "repetition_penalty": self._cfg.repetition_penalty,
             "chunk_length": self._cfg.chunk_length,
-            "prosody": {
-                "speed": self._cfg.speed,
-                "volume": self._cfg.volume_db,
-            },
         }
         if self._cfg.latency != "normal":
             request_body["latency"] = self._cfg.latency
+
+        # Never send default prosody, and never send custom prosody to the
+        # free models — both s2.1-pro-free and s3-pro-free close the socket
+        # with 1008 unsupported_parameter before producing a single frame.
+        custom_prosody = self._cfg.speed != 1.0 or self._cfg.volume_db != 0.0
+        if custom_prosody and supports_custom_prosody(self._cfg.model):
+            request_body["prosody"] = {
+                "speed": self._cfg.speed,
+                "volume": self._cfg.volume_db,
+            }
+        elif custom_prosody:
+            logger.info(
+                f"Fish Audio model {self._cfg.model} does not support custom "
+                "prosody — using default speed/volume for this stream"
+            )
 
         start_payload = {"event": "start", "request": request_body}
 
@@ -134,10 +155,21 @@ class FishAudioTTS:
                         logger.error(f"Fish Audio error: {self.last_error}")
                     await self._packet_queue.put(None)
                     return
+                elif ev == "error":
+                    # Fish sends a structured error event before closing for
+                    # unsupported parameters/bad references. Surface it instead
+                    # of reducing the failure to an opaque 1008 close.
+                    self.last_error = str(evt.get("error") or evt.get("message") or evt)
+                    logger.error(f"Fish Audio error: {self.last_error}")
+                    await self._packet_queue.put(None)
+                    return
                 else:
                     logger.debug(f"[tts] Unknown event: {ev} — {evt}")
         except websockets.ConnectionClosed as e:
-            logger.info(f"[tts] WebSocket closed (code={e.code}, audio_count={audio_count})")
+            reason = getattr(e, "reason", "") or ""
+            logger.info(f"[tts] WebSocket closed (code={e.code}, reason={reason!r}, audio_count={audio_count})")
+            if not self.last_error and getattr(e, "code", None) in (1003, 1008, 1011):
+                self.last_error = f"websocket closed {e.code}: {reason or 'no reason'}"
         except Exception as e:
             logger.warning(f"Fish Audio read loop error: {e!r} (audio_count={audio_count})")
         logger.info(f"[tts] Read loop ended (total audio packets: {audio_count})")

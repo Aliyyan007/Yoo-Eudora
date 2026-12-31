@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import os
 import queue as _queue
+import sys
 import threading
 import time
 from typing import Optional, Callable, Awaitable
@@ -34,7 +35,7 @@ from loguru import logger
 
 from .vad import SileroVAD, WebRTCVAD, VADResult
 from .asr import StreamingASR
-from .tts import FishAudioTTS, TTSConfig
+from .tts import FishAudioTTS, TTSConfig, supports_custom_prosody
 from .audio_source import OpusAudioSource, ComfortNoiseSource
 from .chunker import chunk_text, speakable
 from .ogg_demux import OggDemuxer
@@ -170,8 +171,12 @@ _STREAM_ASR_DISABLED = os.getenv("VOICE_STREAM_ASR", "1") == "0"
 # noisereduce is a spectral-gating CPU hog — opt-in via VOICE_NOISE_SUPPRESS=1.
 # Whisper handles noisy audio well on its own.
 _NOISE_SUPPRESS_DISABLED = os.getenv("VOICE_NOISE_SUPPRESS", "0") != "1"
-# VAD backend: "webrtc" (~50x cheaper, eats 48kHz directly) or "silero"
-_VAD_BACKEND = os.getenv("VOICE_VAD", "silero").lower()
+# VAD backend: "webrtc" (~50x cheaper, eats 48kHz directly) or "silero".
+# Linux hosts (Render) default to WebRTC so VAD/ASR don't starve the packet
+# workers on weak CPUs; VOICE_VAD=silero remains available as an override.
+_VAD_BACKEND = os.getenv(
+    "VOICE_VAD", "webrtc" if sys.platform.startswith("linux") else "silero"
+).lower()
 _WEBRTC_AGGRESSIVENESS = int(os.getenv("VOICE_WEBRTC_MODE", "1"))
 
 # Short interjections that are always real speech, never noise
@@ -254,6 +259,7 @@ class VoicePipeline:
         # state reads). DSP runs on a dedicated thread pool, not the loop.
         self._user_pkt_queues: dict[int, asyncio.Queue] = {}
         self._user_pkt_workers: dict[int, asyncio.Task] = {}
+        self._user_pkt_drops: dict[int, int] = {}
         self._dsp_pool = None  # lazy ThreadPoolExecutor for decode+VAD work
 
         # Social-brain state — algorithmic, per-user:
@@ -504,7 +510,27 @@ class VoicePipeline:
         try:
             q.put_nowait(opus_packet)
         except asyncio.QueueFull:
-            pass  # already behind — drop stale audio rather than pile up
+            # Already behind — dropping the NEWEST packet while draining a
+            # multi-second backlog makes the bot hear everything late. Shed
+            # the oldest ~0.5s instead and keep the live edge of speech.
+            dropped = 0
+            for _ in range(25):
+                try:
+                    q.get_nowait()
+                    dropped += 1
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                q.put_nowait(opus_packet)
+            except asyncio.QueueFull:
+                pass
+            total = self._user_pkt_drops.get(user_id, 0) + max(dropped, 1)
+            self._user_pkt_drops[user_id] = total
+            if total <= 100 or total % 250 < 25:
+                logger.warning(
+                    f"[voice] User {user_id} audio backlog full — dropped "
+                    f"{dropped} stale packets ({total} total)"
+                )
 
     async def _pkt_worker(self, user_id: int) -> None:
         """Serially drain a user's packet queue — one packet at a time,
@@ -1747,6 +1773,12 @@ class VoicePipeline:
         angry turn gets louder and faster, like a real person's voice."""
         import random as _rng
         from dataclasses import replace as _dc_replace
+        if not supports_custom_prosody(self._tts_config.model):
+            # Free Fish models hard-reject even ±0.01x speed or ±0.1dB volume.
+            # Keep the turn-level emotional prompt directives, but leave the
+            # wire prosody at the only values those models accept.
+            logger.info("[voice] Voice variation: natural (free model default prosody)")
+            return _dc_replace(self._tts_config, volume_db=0.0, speed=1.0)
         volume_roll = _rng.random()
         if volume_roll < 0.20:
             volume_db, voice_mood = -2.0, "soft"
@@ -1857,42 +1889,76 @@ class VoicePipeline:
                 except Exception:
                     pass  # loop already closed (teardown mid-playback)
 
-            # Feed text in chunks and collect audio packets
+            # Feed text in chunks and collect audio packets. If the websocket
+            # opens but dies before yielding audio (Fish rejects some start
+            # parameters asynchronously), retry once on a fresh stream instead
+            # of letting the reply vanish into 0.2s of silence.
             async def _feed_and_collect():
-                demux = OggDemuxer()
+                nonlocal tts
                 ogg_chunk_count = 0
+                chunks = chunk_text(text)
+                logger.info(f"[voice] TTS feeding {len(chunks)} chunks for: '{text[:60]}'")
                 try:
-                    chunks = chunk_text(text)
-                    logger.info(f"[voice] TTS feeding {len(chunks)} chunks for: '{text[:60]}'")
-                    for chunk in chunks:
-                        if speakable(chunk):
-                            await tts.push_text(chunk)
-                            await tts.flush()
-                    await tts.end_turn()
+                    for attempt in range(2):
+                        frames_before = packet_count[0]
+                        error = None
+                        try:
+                            demux = OggDemuxer()
+                            for chunk in chunks:
+                                if speakable(chunk):
+                                    await tts.push_text(chunk)
+                                    await tts.flush()
+                            await tts.end_turn()
 
-                    # Collect OGG chunks from TTS, demux into raw Opus frames
-                    async for ogg_chunk in tts.packets():
-                        if ogg_chunk is not None:
-                            ogg_chunk_count += 1
-                            # Feed OGG container to demuxer → extract raw Opus packets
-                            demux.feed(ogg_chunk)
-                            for opus_pkt in demux.packets():
+                            # Collect OGG chunks from TTS, demux into raw Opus frames
+                            async for ogg_chunk in tts.packets():
+                                if ogg_chunk is not None:
+                                    ogg_chunk_count += 1
+                                    demux.feed(ogg_chunk)
+                                    for opus_pkt in demux.packets():
+                                        packet_count[0] += 1
+                                        play_queue.put(opus_pkt)
+
+                            # Flush any remaining packets from the demuxer
+                            for opus_pkt in demux.flush():
                                 packet_count[0] += 1
                                 play_queue.put(opus_pkt)
+                        except Exception as e:
+                            error = repr(e)
 
-                    # Flush any remaining packets from the demuxer
-                    for opus_pkt in demux.flush():
-                        packet_count[0] += 1
-                        play_queue.put(opus_pkt)
+                        if packet_count[0] > frames_before:
+                            break
+                        error = error or tts.last_error or "stream ended without audio"
+                        if attempt == 0:
+                            logger.warning(
+                                f"[voice] TTS produced no audio ({error}) — retrying once")
+                            try:
+                                await tts.close()
+                            except Exception:
+                                pass
+                            retry_cfg = tts_cfg
+                            if "unsupported" in str(error).lower():
+                                from dataclasses import replace as _dc_replace
+                                retry_cfg = _dc_replace(tts_cfg, speed=1.0, volume_db=0.0)
+                            tts = FishAudioTTS(retry_cfg)
+                            try:
+                                await tts.open()
+                            except Exception as e:
+                                error = repr(e)
+                                logger.error(f"[voice] TTS retry open failed: {error}")
+                                break
+                        else:
+                            logger.error(f"[voice] TTS produced no audio after retry ({error})")
 
                     logger.info(f"[voice] TTS collected {packet_count[0]} Opus frames from {ogg_chunk_count} OGG chunks")
-                    # Signal end
-                    play_queue.put(None)
                 except Exception as e:
                     logger.error(f"TTS feed/collect error: {e!r}")
-                    play_queue.put(None)
                 finally:
-                    await tts.close()
+                    play_queue.put(None)
+                    try:
+                        await tts.close()
+                    except Exception:
+                        pass
 
             # Start feeding TTS in background
             feed_task = asyncio.create_task(_feed_and_collect())
@@ -2103,7 +2169,11 @@ class VoicePipeline:
                     self.start_comfort_noise()
                     self._last_bot_speech_time = time.time()
 
-                return produced[0]
+                # Text being pushed is not enough — a websocket can reject the
+                # session after open() and yield zero audio frames. Treat that
+                # as unspoken so the caller falls back to the full-reply path
+                # with a fresh TTS stream instead of going silent.
+                return produced[0] and packet_count[0] > 0
             finally:
                 self._speak_active = False
 
@@ -2178,6 +2248,7 @@ class VoicePipeline:
         # then take the per-user lock so a _dsp_frame already in-flight on
         # the pool finishes before we pop its decoder/resampler/VAD.
         self._user_pkt_queues.pop(user_id, None)
+        self._user_pkt_drops.pop(user_id, None)
         pkt_task = self._user_pkt_workers.pop(user_id, None)
         if pkt_task and not pkt_task.done():
             pkt_task.cancel()
@@ -2256,6 +2327,7 @@ class VoicePipeline:
         self._finalizing.clear()
         self._user_carry_pcm.clear()
         self._user_pkt_queues.clear()
+        self._user_pkt_drops.clear()
         for task in self._user_pkt_workers.values():
             if not task.done():
                 task.cancel()
